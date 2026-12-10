@@ -215,5 +215,68 @@ describe('Render Framing & Aspect Ratio Fidelity Suite', () => {
       expect(cumulativeTime).toBeCloseTo(15.10, 2);
     });
   });
+
+  describe('Test H — Vertical 9:16 (1080x1920) Target Rendering Geometry', () => {
+    const VERT_W = 1080;
+    const VERT_H = 1920;
+    const VERT_RATIO = 9 / 16;
+
+    it('renders native 9:16 (1080x1920) without distortion or cropping at 1.0x', () => {
+      const geom = calculateRenderClipGeometry(1080, 1920, 1.0, 0, 0, VERT_W, VERT_H);
+
+      expect(geom.outputWidth).toBe(1080);
+      expect(geom.outputHeight).toBe(1920);
+      expect(geom.scaledWidth).toBe(1080);
+      expect(geom.scaledHeight).toBe(1920);
+      expect(geom.cropX).toBe(0);
+      expect(geom.cropY).toBe(0);
+      expect(geom.scaledAspectRatio).toBeCloseTo(VERT_RATIO, 4);
+
+      const filter = generateFFmpegVideoFilter(geom);
+      expect(filter).toBe('[0:v]scale=1080:1920:force_original_aspect_ratio=disable,crop=1080:1920:0:0,setsar=1,fps=30,setpts=PTS-STARTPTS[outv]');
+    });
+
+    it('scales 16:9 landscape (1920x1080) to cover 1080x1920 height with centered horizontal crop', () => {
+      const geom = calculateRenderClipGeometry(1920, 1080, 1.0, 0, 0, VERT_W, VERT_H);
+
+      // baseScale = max(1080/1920, 1920/1080) = 1.7777...
+      // scaledWidth = 1920 * 1.7777... = 3414 (even), scaledHeight = 1920
+      expect(geom.scaledWidth).toBe(3414);
+      expect(geom.scaledHeight).toBe(1920);
+      expect(geom.scaledAspectRatio).toBeCloseTo(16 / 9, 2);
+      expect(geom.cropX).toBe(1167); // (3414 - 1080) / 2
+      expect(geom.cropY).toBe(0);
+
+      const filter = generateFFmpegVideoFilter(geom);
+      expect(filter).toContain('scale=3414:1920');
+      expect(filter).toContain('crop=1080:1920:1167:0');
+    });
+
+    it('applies horizontal pan bounds on 16:9 landscape into 9:16 without exposing black borders', () => {
+      const bounds = calculatePanBounds(1920, 1080, 1.0, 'cover', VERT_RATIO);
+
+      const geomLeftEdge = calculateRenderClipGeometry(1920, 1080, 1.0, bounds.maxX, 0, VERT_W, VERT_H);
+      expect(geomLeftEdge.cropX).toBe(0);
+      expect(geomLeftEdge.cropY).toBe(0);
+
+      const geomRightEdge = calculateRenderClipGeometry(1920, 1080, 1.0, bounds.minX, 0, VERT_W, VERT_H);
+      expect(geomRightEdge.cropX).toBe(geomRightEdge.scaledWidth - VERT_W);
+      expect(geomRightEdge.cropY).toBe(0);
+    });
+
+    it('preserves 1:1 square (1000x1000) into 1080x1920 with horizontal crop and pan', () => {
+      const geom = calculateRenderClipGeometry(1000, 1000, 1.0, 0, 0, VERT_W, VERT_H);
+      expect(geom.scaledWidth).toBe(1920);
+      expect(geom.scaledHeight).toBe(1920);
+      expect(geom.scaledAspectRatio).toBe(1.0);
+      expect(geom.cropX).toBe(420); // (1920 - 1080) / 2
+      expect(geom.cropY).toBe(0);
+
+      const panned = calculateRenderClipGeometry(1080, 1080, 1.0, 20, 0, VERT_W, VERT_H);
+      // deltaX = 1080 * 0.2 = 216 -> cropX = 420 - 216 = 204
+      expect(panned.cropX).toBe(204);
+      expect(panned.cropY).toBe(0);
+    });
+  });
 });
 

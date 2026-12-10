@@ -7,8 +7,8 @@ import { RelinkModal } from './components/RelinkModal';
 import { useProject } from './state/useProjectStore';
 import { Music, Plus, Sparkles, Loader2, Folder } from 'lucide-react';
 import { pickAndroidMedia, pickAndroidVoiceover, isNativeAndroid } from './platform/androidMedia';
-import { formatSecondsToMinutes } from './engine/schema';
-import { MediaAsset } from './types/project';
+import { formatSecondsToMinutes, getProjectModeFromResolution } from './engine/schema';
+import { MediaAsset, ProjectMode } from './types/project';
 import { captureVideoThumbnail } from './engine/mediaThumbnail';
 
 const MediaPreviewThumbnail: React.FC<{ asset: MediaAsset }> = ({ asset }) => {
@@ -66,7 +66,12 @@ const MediaPreviewThumbnail: React.FC<{ asset: MediaAsset }> = ({ asset }) => {
   );
 };
 
-const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
+export interface LongFormEditorProps {
+  onBack?: () => void;
+  mode?: ProjectMode;
+}
+
+const LongFormEditor: React.FC<LongFormEditorProps> = ({ onBack, mode = 'horizontal' }) => {
   const {
     project,
     voiceover,
@@ -81,8 +86,9 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
     isGeneratingDraft,
     isPreparing,
     preparationProgress,
-    prepareProject,
-    generateAIDraft,
+    preparationError,
+    draftError,
+    buildVideo,
     relinkSingleMediaAsset,
     relinkVoiceover,
     setTimelineScale,
@@ -116,7 +122,7 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
     canRedo,
     saveHistory,
 
-  } = useProject();
+  } = useProject(mode);
 
   const [isRenderModalOpen, setIsRenderModalOpen] = useState(false);
   const [isRelinkModalOpen, setIsRelinkModalOpen] = useState(false);
@@ -170,8 +176,7 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
   };
 
   const handleBuildVideo = async () => {
-    await prepareProject();
-    await generateAIDraft();
+    await buildVideo();
   };
 
   const handleReplaceClip = (id: string) => {
@@ -190,6 +195,10 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
 
   const canBuild = project.media.length > 0 && voiceover;
   const hasDraft = project.timeline.length > 0;
+  const isVertical = getProjectModeFromResolution(project.resolution) === 'vertical';
+  const previewStageClassName = isVertical
+    ? 'relative w-full h-[48dvh] min-h-[260px] max-h-[440px] bg-black shrink-0 border-b border-editor-panelBorder flex items-center justify-center'
+    : 'relative w-full aspect-video bg-black shrink-0 border-b border-editor-panelBorder';
 
   return (
     <div className="min-h-screen bg-editor-bg text-slate-100 flex flex-col overflow-x-hidden overflow-y-auto">
@@ -208,10 +217,12 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
       <main className="flex-1 flex flex-col w-full max-w-lg mx-auto bg-editor-bg shadow-2xl pb-24 min-h-[100vh]">
         
         {/* Video Window */}
-        <div className="relative w-full aspect-video bg-black shrink-0 border-b border-editor-panelBorder">
+        <div className={previewStageClassName} data-preview-aspect={isVertical ? '9:16' : '16:9'}>
           <PreviewCanvas
             activeItem={effectiveTimelineItem}
             activeAsset={effectiveMediaAsset}
+            resolution={project.resolution}
+            frame={project.frame}
             currentTime={currentTime}
             isPlaying={isPlaying}
             
@@ -289,6 +300,14 @@ const LongFormEditor: React.FC<{onBack?: () => void}> = ({onBack}) => {
 
         {/* Padding container for content below */}
         <div className="p-4 space-y-6">
+          {(preparationError || draftError) && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-500/40 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200"
+            >
+              {preparationError || draftError}
+            </div>
+          )}
           
           {/* Voiceover Section */}
           <section>

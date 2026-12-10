@@ -1,6 +1,25 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { LongFormProject, MediaAsset, TimelineItem, TransformState, VoiceoverTrack, ProjectFrameConfig } from '../types/project';
-import { createDefaultTransform, createInitialProject, classifyAspectRatio, DEFAULT_BOLLYWOOD_FRAME } from '../engine/schema';
+import {
+  LongFormProject,
+  MediaAsset,
+  ProjectMode,
+  ProjectResolution,
+  TimelineItem,
+  TransformState,
+  VoiceoverTrack,
+  ProjectFrameConfig,
+} from '../types/project';
+import {
+  createDefaultTransform,
+  createInitialProjectForMode,
+  classifyAspectRatio,
+  DEFAULT_BOLLYWOOD_FRAME,
+  getProjectModeFromResolution,
+  getResolutionAspectRatio,
+  HORIZONTAL_RESOLUTION,
+  normalizeFrameConfig,
+  validateSupportedResolution,
+} from '../engine/schema';
 import { extractAudioWaveform } from '../engine/audio';
 import { transcribeAudioFile } from '../engine/transcription';
 import { analyzeMediaAsset } from '../engine/mediaAnalysis';
@@ -22,8 +41,11 @@ import {
   loadProjectLocal,
   saveMediaBlob,
   deleteMediaBlob,
-  clearLocalProject,
+  clearProjectLocal,
+  collectProjectAssetIds,
+  collectProjectNativePaths,
   hydrateProjectWithBlobs,
+  isNativePathReferencedByOtherMode,
 } from '../engine/persistence';
 import { removeNativeMedia, NativeVoiceoverAsset } from '../platform/androidMedia';
 
@@ -40,9 +62,300 @@ function safeRevokeObjectURL(url?: string) {
   }
 }
 
-export function useProject() {
+export function revokeProjectMediaUrls(
+  project?: Pick<LongFormProject, 'media' | 'voiceover'> | null
+): void {
+  if (!project) return;
+  if (project.voiceover?.url) {
+    safeRevokeObjectURL(project.voiceover.url);
+  }
+  for (const m of project.media || []) {
+    if (m.url) {
+      safeRevokeObjectURL(m.url);
+    }
+  }
+}
+
+async function safeRemoveNativeMedia(nativePath: string | undefined, mode: ProjectMode): Promise<void> {
+  if (!nativePath) return;
+  try {
+    const referencedElsewhere = await isNativePathReferencedByOtherMode(nativePath, mode);
+    if (!referencedElsewhere) {
+      await removeNativeMedia(nativePath);
+    }
+  } catch (e) {
+    console.warn('Failed to safely remove native media:', e);
+  }
+}
+
+export function normalizeImportedProjectForMode(
+  imported: LongFormProject,
+  mode: ProjectMode
+): { ok: true; project: LongFormProject } | { ok: false; error: string } {
+  let resolution: ProjectResolution = { ...HORIZONTAL_RESOLUTION };
+  if (imported.resolution !== undefined && imported.resolution !== null) {
+    const resCheck = validateSupportedResolution(imported.resolution);
+    if (!resCheck.resolution) {
+      return {
+        ok: false,
+        error: resCheck.error || 'Unsupported project resolution.',
+      };
+    }
+    resolution = resCheck.resolution;
+  }
+
+  const importedMode = getProjectModeFromResolution(resolution);
+  if (importedMode !== mode) {
+    return {
+      ok: false,
+      error: `Cannot import ${importedMode} (${resolution.aspectRatio}) project into ${mode} mode without converting format.`,
+    };
+  }
+
+  return {
+    ok: true,
+    project: {
+      ...imported,
+      resolution,
+      frame: normalizeFrameConfig(imported.frame, resolution),
+    },
+  };
+}
+
+export async function loadHydratedProjectForMode(mode: ProjectMode): Promise<{
+  project: LongFormProject | null;
+  savedAt: number | null;
+}> {
+  const stored = await loadProjectLocal(mode);
+  if (!stored || !stored.project) {
+    return { project: null, savedAt: null };
+  }
+  const hydrated = await hydrateProjectWithBlobs(stored.project);
+  return { project: hydrated, savedAt: stored.savedAt };
+}
+
+export async function persistProjectForMode(
+  project: LongFormProject,
+  mode: ProjectMode,
+  revision: number = Date.now()
+): Promise<void> {
+  if (getProjectModeFromResolution(project.resolution) !== mode) {
+    throw new Error(`Project resolution does not match ${mode} store mode.`);
+  }
+  await saveProjectLocal(project, revision, mode);
+}
+
+export function normalizeDraftTimelineForResolution(
+  timeline: TimelineItem[],
+  media: MediaAsset[],
+  resolution?: ProjectResolution
+): TimelineItem[] {
+  const targetAspectRatio = getResolutionAspectRatio(resolution);
+  const mediaById = new Map(media.map((m) => [m.id, m]));
+  return timeline.map((item) => {
+    const asset = mediaById.get(item.mediaId);
+    if (!asset) return item;
+    const defaultTransform = createDefaultTransform(asset.width, asset.height, targetAspectRatio);
+    return {
+      ...item,
+      transform: {
+        ...defaultTransform,
+        ...item.transform,
+        crop: defaultTransform.crop,
+      },
+    };
+  });
+}
+
+export interface BuildVideoWorkflowContext {
+  getProject: () => LongFormProject;
+  isActive: () => boolean;
+  isBuildInFlight: () => boolean;
+  setBuildInFlight: (inFlight: boolean) => void;
+  setIsPreparing: (preparing: boolean) => void;
+  setPreparationProgress: (progress: PreparationProgress | null) => void;
+  setPreparationError: (err: string | null) => void;
+  setIsGeneratingDraft: (generating: boolean) => void;
+  setDraftError: (err: string | null) => void;
+  setDraftStats: (stats: DraftStats | null) => void;
+  setSelectedItemId: (id: string | null) => void;
+  setIsDirty: (dirty: boolean) => void;
+  saveHistory: () => void;
+  applyPreparedProject: (
+    updatedVoiceover?: VoiceoverTrack,
+    updatedMedia?: MediaAsset[]
+  ) => LongFormProject;
+  applyGeneratedTimeline: (timeline: TimelineItem[]) => void;
+  runPreparation?: typeof prepareProjectPipeline;
+  runDraftGeneration?: typeof generateDraftTimeline;
+  draftOptions?: DraftOptions;
+}
+
+export interface BuildVideoWorkflowResult {
+  started: boolean;
+  success: boolean;
+  cancelled: boolean;
+  draftGenerated: boolean;
+  error?: string;
+}
+
+/**
+ * Coordinates one-click "Build my video" sequentially using live project state
+ * instead of stale closures: runs preparation/transcription first, commits updated
+ * voiceover/media synchronously, and generates the semantic draft exactly once.
+ */
+export async function runBuildVideoWorkflow(
+  ctx: BuildVideoWorkflowContext
+): Promise<BuildVideoWorkflowResult> {
+  if (ctx.isBuildInFlight() || !ctx.isActive()) {
+    return { started: false, success: false, cancelled: false, draftGenerated: false };
+  }
+
+  ctx.setBuildInFlight(true);
+  const initialProject = ctx.getProject();
+  const prepareFn = ctx.runPreparation ?? prepareProjectPipeline;
+  const draftFn = ctx.runDraftGeneration ?? generateDraftTimeline;
+
+  try {
+    ctx.setIsPreparing(true);
+    ctx.setPreparationError(null);
+    ctx.setDraftError(null);
+
+    const prepResult = await prepareFn(initialProject, (progress) => {
+      if (ctx.isActive()) {
+        ctx.setPreparationProgress(progress);
+      }
+    });
+
+    if (!ctx.isActive()) {
+      return { started: true, success: false, cancelled: true, draftGenerated: false };
+    }
+
+    let latestProject = ctx.getProject();
+    if (prepResult.updatedVoiceover || prepResult.updatedMedia) {
+      latestProject = ctx.applyPreparedProject(
+        prepResult.updatedVoiceover,
+        prepResult.updatedMedia
+      );
+      ctx.setIsDirty(true);
+    }
+
+    if (!prepResult.success) {
+      const msg =
+        prepResult.errors.length > 0
+          ? prepResult.errors.join(' • ')
+          : 'Preparation pipeline failed';
+      ctx.setPreparationError(msg);
+      return {
+        started: true,
+        success: false,
+        cancelled: false,
+        draftGenerated: false,
+        error: msg,
+      };
+    }
+
+    ctx.setIsPreparing(false);
+
+    if (
+      !latestProject.voiceover ||
+      !latestProject.voiceover.segments ||
+      latestProject.voiceover.segments.length === 0
+    ) {
+      const msg =
+        'Transcript segments are required to generate an AI draft. Please transcribe your voiceover first.';
+      ctx.setDraftError(msg);
+      return {
+        started: true,
+        success: false,
+        cancelled: false,
+        draftGenerated: false,
+        error: msg,
+      };
+    }
+
+    if (latestProject.media.length === 0) {
+      const msg =
+        'Media assets are required to generate an AI draft. Please import and analyze media first.';
+      ctx.setDraftError(msg);
+      return {
+        started: true,
+        success: false,
+        cancelled: false,
+        draftGenerated: false,
+        error: msg,
+      };
+    }
+
+    ctx.saveHistory();
+    ctx.setIsGeneratingDraft(true);
+
+    const draftResult = await draftFn(
+      latestProject.voiceover.segments,
+      latestProject.media,
+      {
+        folders: latestProject.folders || [],
+        ...(ctx.draftOptions || {}),
+      }
+    );
+
+    if (!ctx.isActive()) {
+      return { started: true, success: false, cancelled: true, draftGenerated: false };
+    }
+
+    ctx.applyGeneratedTimeline(draftResult.timeline);
+    ctx.setDraftStats(draftResult.stats);
+    if (draftResult.timeline.length > 0) {
+      ctx.setSelectedItemId(draftResult.timeline[0].id);
+    }
+    ctx.setIsDirty(true);
+
+    return {
+      started: true,
+      success: true,
+      cancelled: false,
+      draftGenerated: true,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Build video failed';
+    if (ctx.isActive()) {
+      ctx.setPreparationError(msg);
+    }
+    return {
+      started: true,
+      success: false,
+      cancelled: !ctx.isActive(),
+      draftGenerated: false,
+      error: msg,
+    };
+  } finally {
+    if (ctx.isActive()) {
+      ctx.setIsPreparing(false);
+      ctx.setIsGeneratingDraft(false);
+    }
+    ctx.setBuildInFlight(false);
+  }
+}
+
+export async function resetPersistedProjectForMode(
+  mode: ProjectMode,
+  previousProject?: LongFormProject | null
+): Promise<LongFormProject> {
+  const extraAssetIds = Array.from(collectProjectAssetIds(previousProject));
+  await clearProjectLocal(mode, extraAssetIds);
+
+  if (previousProject) {
+    const nativePaths = Array.from(collectProjectNativePaths(previousProject));
+    await Promise.all(nativePaths.map((p) => safeRemoveNativeMedia(p, mode)));
+    revokeProjectMediaUrls(previousProject);
+  }
+
+  return createInitialProjectForMode(mode);
+}
+
+export function useProject(mode: ProjectMode = 'horizontal') {
   const [project, setProject] = useState<LongFormProject>(() => {
-    return createInitialProject();
+    return createInitialProjectForMode(mode);
   });
 
   const [past, setPast] = useState<LongFormProject[]>([]);
@@ -74,33 +387,95 @@ export function useProject() {
 
   const projectRef = useRef<LongFormProject>(project);
   projectRef.current = project;
+  const modeRef = useRef<ProjectMode>(mode);
+  const previousModeRef = useRef<ProjectMode>(mode);
+  const isHydratingRef = useRef<boolean>(isHydrating);
+  isHydratingRef.current = isHydrating;
+  const isDirtyRef = useRef<boolean>(isDirty);
+  isDirtyRef.current = isDirty;
+  const sessionTokenRef = useRef<number>(0);
+  const isBuildInFlightRef = useRef<boolean>(false);
   const saveTimeoutRef = useRef<number | null>(null);
 
-  // 1. Initial Local State Hydration from IndexedDB on startup
+  // 1. Mode-aware Local State Hydration from IndexedDB on startup and mode switch
   useEffect(() => {
     let isMounted = true;
+    const prevMode = previousModeRef.current;
+    const isModeSwitch = prevMode !== mode;
+
+    if (saveTimeoutRef.current) {
+      window.clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+
+    // Flush any unsaved dirty edits for the previous mode before resetting to the new mode
+    if (isModeSwitch && !isHydratingRef.current && isDirtyRef.current) {
+      const prevSnapshot = projectRef.current;
+      if (getProjectModeFromResolution(prevSnapshot.resolution) === prevMode) {
+        persistProjectForMode(prevSnapshot, prevMode).catch((err) =>
+          console.warn('Flush save on mode switch error:', err)
+        );
+      }
+    }
+
+    previousModeRef.current = mode;
+    modeRef.current = mode;
+    isBuildInFlightRef.current = false;
+    const activeSession = ++sessionTokenRef.current;
+
+    if (isModeSwitch) {
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.pause();
+        audioPlayerRef.current.src = '';
+      }
+      revokeProjectMediaUrls(projectRef.current);
+      const fresh = createInitialProjectForMode(mode);
+      projectRef.current = fresh;
+      setProject(fresh);
+      setPast([]);
+      setFuture([]);
+      setSelectedItemId(null);
+      setSelectedMediaId(null);
+      setActiveFolderId(null);
+      currentTimeRef.current = 0;
+      setCurrentTime(0);
+      setIsPlaying(false);
+      setIsDirty(false);
+      setLastSavedTime(null);
+      setDraftStats(null);
+      setDraftError(null);
+      setTranscriptionError(null);
+      setPreparationProgress(null);
+      setPreparationError(null);
+    }
+
+    isHydratingRef.current = true;
+    setIsHydrating(true);
+
     (async () => {
       try {
-        const stored = await loadProjectLocal();
-        if (stored && stored.project && isMounted) {
-          const hydrated = await hydrateProjectWithBlobs(stored.project);
-          if (isMounted) {
-            setProject(hydrated);
-            setLastSavedTime(stored.savedAt);
-          }
+        const { project: hydrated, savedAt } = await loadHydratedProjectForMode(mode);
+        if (hydrated && isMounted && sessionTokenRef.current === activeSession && modeRef.current === mode) {
+          setProject(hydrated);
+          setPast([]);
+          setFuture([]);
+          setLastSavedTime(savedAt);
+          setIsDirty(false);
         }
       } catch (err) {
         console.warn('Failed to load local project on startup:', err);
       } finally {
-        if (isMounted) {
+        if (isMounted && sessionTokenRef.current === activeSession) {
+          isHydratingRef.current = false;
           setIsHydrating(false);
         }
       }
     })();
+
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [mode]);
 
   // 2. Debounced Local Autosave on Project State Mutations
   useEffect(() => {
@@ -110,32 +485,56 @@ export function useProject() {
       window.clearTimeout(saveTimeoutRef.current);
     }
 
+    const targetMode = mode;
+    const targetSession = sessionTokenRef.current;
+    const snapshot = project;
+
     saveTimeoutRef.current = window.setTimeout(async () => {
+      if (sessionTokenRef.current !== targetSession || modeRef.current !== targetMode) {
+        return;
+      }
+      if (getProjectModeFromResolution(snapshot.resolution) !== targetMode) {
+        return;
+      }
       setIsSavingLocal(true);
       try {
-        await saveProjectLocal(projectRef.current);
-        setLastSavedTime(Date.now());
+        await persistProjectForMode(snapshot, targetMode);
+        if (sessionTokenRef.current === targetSession) {
+          setLastSavedTime(Date.now());
+        }
       } catch (err) {
         console.warn('Autosave error:', err);
       } finally {
-        setIsSavingLocal(false);
+        if (sessionTokenRef.current === targetSession) {
+          setIsSavingLocal(false);
+        }
       }
     }, 400);
 
     return () => {
       if (saveTimeoutRef.current) {
         window.clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
       }
     };
-  }, [project, isHydrating]);
+  }, [project, isHydrating, mode]);
 
   // 3. Page Lifecycle & Backgrounding Flush (visibilitychange, pagehide, beforeunload)
   useEffect(() => {
     const flushSave = async () => {
-      if (!isHydrating && projectRef.current) {
+      const activeMode = modeRef.current;
+      const activeSession = sessionTokenRef.current;
+      const snapshot = projectRef.current;
+      if (
+        !isHydratingRef.current &&
+        snapshot &&
+        getProjectModeFromResolution(snapshot.resolution) === activeMode
+      ) {
         try {
-          await saveProjectLocal(projectRef.current);
-          setLastSavedTime(Date.now());
+          await persistProjectForMode(snapshot, activeMode);
+          if (sessionTokenRef.current === activeSession) {
+            setLastSavedTime(Date.now());
+          }
         } catch (e) {
           console.warn('Flush save error:', e);
         }
@@ -161,7 +560,7 @@ export function useProject() {
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
     };
-  }, [isHydrating]);
+  }, [isHydrating, mode]);
 
   // Initialize hidden audio element for voiceover playback synchronization
   useEffect(() => {
@@ -296,13 +695,15 @@ export function useProject() {
 
   // Set Voiceover Audio (Local Ingestion + Peak Waveform Extraction)
   const setVoiceoverAudio = useCallback(async (file: File) => {
+    const activeMode = modeRef.current;
+    const activeSession = sessionTokenRef.current;
     const ext = file.name.split('.').pop()?.toLowerCase() || 'audio';
     const url = URL.createObjectURL(file);
     const id = `voiceover_${Date.now()}`;
 
-    // Persist audio blob to IndexedDB
+    // Persist audio blob to IndexedDB under current mode
     try {
-      await saveMediaBlob(id, file, file.name, 'audio');
+      await saveMediaBlob(id, file, file.name, 'audio', activeMode);
     } catch (e) {
       console.warn('Failed to persist voiceover blob:', e);
     }
@@ -333,12 +734,21 @@ export function useProject() {
       waveformData = Array(240).fill(0.3);
     }
 
+    if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+      safeRevokeObjectURL(url);
+      deleteMediaBlob(id, activeMode).catch(() => {});
+      return;
+    }
+
     setProject((prev) => {
-      // Clean up previous voiceover blob URL and storage
+      // Clean up previous voiceover blob URL and storage safely
       if (prev.voiceover?.id && prev.voiceover.id !== id) {
-        deleteMediaBlob(prev.voiceover.id).catch(() => {});
+        deleteMediaBlob(prev.voiceover.id, activeMode).catch(() => {});
       }
-      if (prev.voiceover?.url && prev.voiceover.url !== url) {
+      if (prev.voiceover?.nativePath) {
+        safeRemoveNativeMedia(prev.voiceover.nativePath, activeMode).catch(() => {});
+      }
+      if (prev.voiceover?.url && !prev.voiceover?.nativePath && prev.voiceover.url !== url) {
         safeRevokeObjectURL(prev.voiceover.url);
       }
 
@@ -370,6 +780,8 @@ export function useProject() {
 
   // Set Native Voiceover Audio (Android native file picker)
   const addNativeVoiceover = useCallback(async (asset: NativeVoiceoverAsset) => {
+    const activeMode = modeRef.current;
+    const activeSession = sessionTokenRef.current;
     const ext = asset.name.split('.').pop()?.toLowerCase() || 'mp3';
     const id = `voiceover_${Date.now()}`;
 
@@ -392,16 +804,20 @@ export function useProject() {
       }
     }
 
+    if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+      return;
+    }
+
     // 2. Waveform representation for timeline display (lightweight default)
     const waveformData = Array(240).fill(0.3);
 
     setProject((prev) => {
       // Clean up previous voiceover blob/file
       if (prev.voiceover?.id && prev.voiceover.id !== id) {
-        deleteMediaBlob(prev.voiceover.id).catch(() => {});
+        deleteMediaBlob(prev.voiceover.id, activeMode).catch(() => {});
       }
       if (prev.voiceover?.nativePath && prev.voiceover.nativePath !== asset.nativePath) {
-        removeNativeMedia(prev.voiceover.nativePath).catch(() => {});
+        safeRemoveNativeMedia(prev.voiceover.nativePath, activeMode).catch(() => {});
       }
       if (prev.voiceover?.url && !prev.voiceover?.nativePath && prev.voiceover.url !== asset.webPath) {
         safeRevokeObjectURL(prev.voiceover.url);
@@ -435,16 +851,17 @@ export function useProject() {
 
   // Remove Voiceover Audio
   const removeVoiceoverAudio = useCallback(() => {
+    const activeMode = modeRef.current;
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current.src = '';
     }
     setProject((prev) => {
       if (prev.voiceover?.id) {
-        deleteMediaBlob(prev.voiceover.id).catch(() => {});
+        deleteMediaBlob(prev.voiceover.id, activeMode).catch(() => {});
       }
       if (prev.voiceover?.nativePath) {
-        removeNativeMedia(prev.voiceover.nativePath).catch(() => {});
+        safeRemoveNativeMedia(prev.voiceover.nativePath, activeMode).catch(() => {});
       }
       if (prev.voiceover?.url && !prev.voiceover?.nativePath) {
         safeRevokeObjectURL(prev.voiceover.url);
@@ -467,6 +884,8 @@ export function useProject() {
         return;
       }
 
+      const activeSession = sessionTokenRef.current;
+      const activeMode = modeRef.current;
       setIsTranscribing(true);
       setTranscriptionError(null);
 
@@ -490,6 +909,10 @@ export function useProject() {
           nativePath,
         });
 
+        if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+          return;
+        }
+
         setProject((prev) => {
           if (!prev.voiceover) return prev;
           return {
@@ -503,10 +926,14 @@ export function useProject() {
         });
         setIsDirty(true);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Transcription failed.';
-        setTranscriptionError(msg);
+        if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+          const msg = err instanceof Error ? err.message : 'Transcription failed.';
+          setTranscriptionError(msg);
+        }
       } finally {
-        setIsTranscribing(false);
+        if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+          setIsTranscribing(false);
+        }
       }
     },
     [project.voiceover]
@@ -655,6 +1082,8 @@ export function useProject() {
 
   // Add uploaded media assets
   const addMediaAssets = useCallback(async (files: FileList | File[], targetFolderId?: string) => {
+    const activeMode = modeRef.current;
+    const activeSession = sessionTokenRef.current;
     const fileArray = Array.from(files);
     const newAssets: MediaAsset[] = [];
 
@@ -670,9 +1099,9 @@ export function useProject() {
       const url = URL.createObjectURL(file);
       const id = `media_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-      // Persist binary blob into IndexedDB
+      // Persist binary blob into IndexedDB under the active mode
       try {
-        await saveMediaBlob(id, file, file.name, mediaType);
+        await saveMediaBlob(id, file, file.name, mediaType, activeMode);
       } catch (e) {
         console.warn(`Failed to persist blob for ${file.name}:`, e);
       }
@@ -750,6 +1179,14 @@ export function useProject() {
       });
     }
 
+    if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+      for (const a of newAssets) {
+        safeRevokeObjectURL(a.url);
+        deleteMediaBlob(a.id, activeMode).catch(() => {});
+      }
+      return;
+    }
+
     if (newAssets.length > 0) {
       setProject((prev) => ({
         ...prev,
@@ -762,7 +1199,7 @@ export function useProject() {
       for (const newAsset of newAssets) {
         if (newAsset.type === 'video') {
           captureVideoThumbnail(newAsset.url).then((thumb) => {
-            if (thumb) {
+            if (thumb && sessionTokenRef.current === activeSession) {
               setProject((prev) => ({
                 ...prev,
                 media: prev.media.map((m) =>
@@ -780,6 +1217,7 @@ export function useProject() {
         (async () => {
           try {
             for (const newAsset of visualAssets) {
+              if (sessionTokenRef.current !== activeSession) break;
               try {
                 // Avoid analyzing if already analyzed
                 let isAlreadyAnalyzed = false;
@@ -1022,14 +1460,15 @@ export function useProject() {
   }, []);
 
   const removeMediaAsset = useCallback((mediaId: string) => {
+    const activeMode = modeRef.current;
     saveHistory();
     setProject((prev) => {
       const target = prev.media.find((m) => m.id === mediaId);
       if (target) {
         if (target.nativePath) {
-          removeNativeMedia(target.nativePath);
+          safeRemoveNativeMedia(target.nativePath, activeMode).catch(() => {});
         } else {
-          deleteMediaBlob(mediaId).catch(() => {});
+          deleteMediaBlob(mediaId, activeMode).catch(() => {});
         }
         if (target.url) {
           safeRevokeObjectURL(target.url);
@@ -1069,7 +1508,11 @@ export function useProject() {
         duration: itemDuration,
         sourceStart: 0,
         sourceDuration: itemDuration,
-        transform: JSON.parse(JSON.stringify(createDefaultTransform(asset.width, asset.height))),
+        transform: JSON.parse(
+          JSON.stringify(
+            createDefaultTransform(asset.width, asset.height, getResolutionAspectRatio(prev.resolution))
+          )
+        ),
       };
 
       return {
@@ -1219,7 +1662,15 @@ export function useProject() {
             y: typeof existingTransform.y === 'number' && !isNaN(existingTransform.y) ? existingTransform.y : 0,
             crop: existingTransform.crop || { x: 0, y: 0, width: 1, height: 1 },
           }
-        : JSON.parse(JSON.stringify(createDefaultTransform(newAsset.width, newAsset.height)));
+        : JSON.parse(
+            JSON.stringify(
+              createDefaultTransform(
+                newAsset.width,
+                newAsset.height,
+                getResolutionAspectRatio(prev.resolution)
+              )
+            )
+          );
 
       const updatedItem: TimelineItem = {
         ...currentItem,
@@ -1252,50 +1703,79 @@ export function useProject() {
 
   // Generate AI Draft Timeline (Step 7)
   const generateAIDraft = useCallback(
-      async (options: DraftOptions = {}) => {
-        saveHistory();
-      if (!project.voiceover || !project.voiceover.segments || project.voiceover.segments.length === 0) {
-        setDraftError('Transcript segments are required to generate an AI draft. Please transcribe your voiceover first.');
-        return;
+    async (options: DraftOptions = {}) => {
+      const currentProject = projectRef.current;
+      if (
+        !currentProject.voiceover ||
+        !currentProject.voiceover.segments ||
+        currentProject.voiceover.segments.length === 0
+      ) {
+        setDraftError(
+          'Transcript segments are required to generate an AI draft. Please transcribe your voiceover first.'
+        );
+        return false;
       }
 
-      if (project.media.length === 0) {
-        setDraftError('Media assets are required to generate an AI draft. Please import and analyze media first.');
-        return;
+      if (currentProject.media.length === 0) {
+        setDraftError(
+          'Media assets are required to generate an AI draft. Please import and analyze media first.'
+        );
+        return false;
       }
 
+      saveHistory();
+      const activeSession = sessionTokenRef.current;
+      const activeMode = modeRef.current;
       setIsGeneratingDraft(true);
       setDraftError(null);
 
       try {
         const result = await generateDraftTimeline(
-          project.voiceover.segments,
-          project.media,
+          currentProject.voiceover.segments,
+          currentProject.media,
           {
-            folders: project.folders || [],
+            folders: currentProject.folders || [],
             ...options,
           }
         );
 
-        setProject((prev) => ({
-          ...prev,
-          timeline: result.timeline,
-          updatedAt: new Date().toISOString(),
-        }));
+        if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+          return false;
+        }
+
+        setProject((prev) => {
+          const nextProject: LongFormProject = {
+            ...prev,
+            timeline: normalizeDraftTimelineForResolution(
+              result.timeline,
+              prev.media,
+              prev.resolution
+            ),
+            updatedAt: new Date().toISOString(),
+          };
+          projectRef.current = nextProject;
+          return nextProject;
+        });
 
         setDraftStats(result.stats);
         if (result.timeline.length > 0) {
           setSelectedItemId(result.timeline[0].id);
         }
         setIsDirty(true);
+        return true;
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Failed to generate AI draft.';
-        setDraftError(msg);
+        if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+          const msg = err instanceof Error ? err.message : 'Failed to generate AI draft.';
+          setDraftError(msg);
+        }
+        return false;
       } finally {
-        setIsGeneratingDraft(false);
+        if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+          setIsGeneratingDraft(false);
+        }
       }
     },
-    [project.voiceover, project.media]
+    []
   );
 
   // Clear all timeline clips
@@ -1418,50 +1898,132 @@ export function useProject() {
 
   const currentlyInspectedMedia = project.media.find((m) => m.id === selectedMediaId) || null;
 
-  // Prepare Project (One-Click Preparation Pipeline)
+  // Prepare Project (Preparation Pipeline only)
   const prepareProject = useCallback(async () => {
+    const activeSession = sessionTokenRef.current;
+    const activeMode = modeRef.current;
     setIsPreparing(true);
     setPreparationError(null);
 
     try {
-      const result: PreparationResult = await prepareProjectPipeline(project, (progress) => {
-        setPreparationProgress(progress);
-      });
+      const result: PreparationResult = await prepareProjectPipeline(
+        projectRef.current,
+        (progress) => {
+          if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+            setPreparationProgress(progress);
+          }
+        }
+      );
+
+      if (sessionTokenRef.current !== activeSession || modeRef.current !== activeMode) {
+        return false;
+      }
 
       if (result.updatedVoiceover || result.updatedMedia) {
-        setProject((prev) => ({
-          ...prev,
-          voiceover: result.updatedVoiceover || prev.voiceover,
-          media: result.updatedMedia || prev.media,
-          updatedAt: new Date().toISOString(),
-        }));
+        setProject((prev) => {
+          const nextProject: LongFormProject = {
+            ...prev,
+            voiceover: result.updatedVoiceover || prev.voiceover,
+            media: result.updatedMedia || prev.media,
+            updatedAt: new Date().toISOString(),
+          };
+          projectRef.current = nextProject;
+          return nextProject;
+        });
         setIsDirty(true);
       }
 
       if (!result.success && result.errors.length > 0) {
         setPreparationError(result.errors.join(' • '));
-      } else if (result.success) {
-        // Automatically generate draft timeline if preparation succeeded
-        if (project.timeline.length === 0) {
-          generateAIDraft();
-        }
+        return false;
       }
+      return result.success;
     } catch (err: any) {
-      const msg = err.message || 'Preparation pipeline failed';
-      setPreparationError(msg);
+      if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+        const msg = err.message || 'Preparation pipeline failed';
+        setPreparationError(msg);
+      }
+      return false;
     } finally {
-      setIsPreparing(false);
+      if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+        setIsPreparing(false);
+      }
     }
-  }, [project, generateAIDraft]);
+  }, []);
+
+  // Single-Tap One-Click Build Workflow (Preparation/Transcription -> Semantic Draft)
+  const buildVideo = useCallback(
+    async (draftOptions: DraftOptions = {}): Promise<BuildVideoWorkflowResult> => {
+      const activeSession = sessionTokenRef.current;
+      const activeMode = modeRef.current;
+
+      return runBuildVideoWorkflow({
+        getProject: () => projectRef.current,
+        isActive: () =>
+          sessionTokenRef.current === activeSession && modeRef.current === activeMode,
+        isBuildInFlight: () => isBuildInFlightRef.current,
+        setBuildInFlight: (inFlight) => {
+          if (sessionTokenRef.current === activeSession && modeRef.current === activeMode) {
+            isBuildInFlightRef.current = inFlight;
+          }
+        },
+        setIsPreparing,
+        setPreparationProgress,
+        setPreparationError,
+        setIsGeneratingDraft,
+        setDraftError,
+        setDraftStats,
+        setSelectedItemId,
+        setIsDirty,
+        saveHistory: () => {
+          setPast((p) => {
+            const pNew = [...p, JSON.parse(JSON.stringify(projectRef.current))];
+            if (pNew.length > 30) return pNew.slice(pNew.length - 30);
+            return pNew;
+          });
+          setFuture([]);
+        },
+        applyPreparedProject: (updatedVoiceover, updatedMedia) => {
+          const prev = projectRef.current;
+          const nextProject: LongFormProject = {
+            ...prev,
+            voiceover: updatedVoiceover || prev.voiceover,
+            media: updatedMedia || prev.media,
+            updatedAt: new Date().toISOString(),
+          };
+          projectRef.current = nextProject;
+          setProject(nextProject);
+          return nextProject;
+        },
+        applyGeneratedTimeline: (timeline) => {
+          const prev = projectRef.current;
+          const nextProject: LongFormProject = {
+            ...prev,
+            timeline: normalizeDraftTimelineForResolution(
+              timeline,
+              prev.media,
+              prev.resolution
+            ),
+            updatedAt: new Date().toISOString(),
+          };
+          projectRef.current = nextProject;
+          setProject(nextProject);
+        },
+        draftOptions,
+      });
+    },
+    []
+  );
 
   // Relink a specific single Media Asset with a replacement file
   const relinkSingleMediaAsset = useCallback((mediaId: string, file: File) => {
+    const activeMode = modeRef.current;
     const ext = file.name.split('.').pop()?.toLowerCase() || '';
     const isVideo = file.type.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v', 'mkv'].includes(ext);
     const isImage = file.type.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'svg'].includes(ext);
     const mediaType = isVideo ? 'video' : isImage ? 'image' : 'audio';
 
-    saveMediaBlob(mediaId, file, file.name, mediaType).catch((e) =>
+    saveMediaBlob(mediaId, file, file.name, mediaType, activeMode).catch((e) =>
       console.warn('Failed to save relinked blob:', e)
     );
 
@@ -1493,10 +2055,11 @@ export function useProject() {
 
   // Relink Voiceover Audio with a replacement file (strictly preserves transcript segments)
   const relinkVoiceover = useCallback((file: File) => {
+    const activeMode = modeRef.current;
     setProject((prev) => {
       if (!prev.voiceover) return prev;
 
-      saveMediaBlob(prev.voiceover.id, file, file.name, 'audio').catch((e) =>
+      saveMediaBlob(prev.voiceover.id, file, file.name, 'audio', activeMode).catch((e) =>
         console.warn('Failed to save relinked voiceover blob:', e)
       );
 
@@ -1519,6 +2082,7 @@ export function useProject() {
 
   // Batch Relink Local Media Files to imported project
   const relinkMediaFiles = useCallback(async (files: FileList | File[]) => {
+    const activeMode = modeRef.current;
     const fileList = Array.from(files);
     const exactNameMap = new Map<string, File>();
     const lowerNameMap = new Map<string, File>();
@@ -1541,7 +2105,7 @@ export function useProject() {
           );
         }
         if (matchedVoFile) {
-          saveMediaBlob(updatedVoiceover.id, matchedVoFile, matchedVoFile.name, 'audio').catch(() => {});
+          saveMediaBlob(updatedVoiceover.id, matchedVoFile, matchedVoFile.name, 'audio', activeMode).catch(() => {});
           if (updatedVoiceover.url) {
             safeRevokeObjectURL(updatedVoiceover.url);
           }
@@ -1564,7 +2128,7 @@ export function useProject() {
         }
 
         if (matchedFile) {
-          saveMediaBlob(m.id, matchedFile, matchedFile.name, m.type).catch(() => {});
+          saveMediaBlob(m.id, matchedFile, matchedFile.name, m.type, activeMode).catch(() => {});
           if (m.url) {
             safeRevokeObjectURL(m.url);
           }
@@ -1592,31 +2156,33 @@ export function useProject() {
   }, []);
 
   const importProject = useCallback((imported: LongFormProject) => {
-    const normalized: LongFormProject = {
-      ...imported,
-      frame: imported.frame ? {
-        enabled: typeof imported.frame.enabled === 'boolean' ? imported.frame.enabled : true,
-        id: imported.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-        name: imported.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-        src: imported.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-      } : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true },
-    };
+    const activeMode = modeRef.current;
+    const normalizedResult = normalizeImportedProjectForMode(imported, activeMode);
+    if (!normalizedResult.ok) {
+      console.warn('Rejected project import due to resolution/mode mismatch:', normalizedResult.error);
+      return;
+    }
+
+    if (saveTimeoutRef.current) {
+      window.clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+
+    sessionTokenRef.current += 1;
+    const normalized = normalizedResult.project;
 
     // Revoke previous media URLs before replacing
     setProject((prev) => {
-      if (prev.voiceover?.url) {
-        safeRevokeObjectURL(prev.voiceover.url);
-      }
-      for (const m of prev.media) {
-        if (m.url) {
-          safeRevokeObjectURL(m.url);
-        }
-      }
+      revokeProjectMediaUrls(prev);
       return normalized;
     });
 
-    saveProjectLocal(normalized).catch((e) => console.warn('Failed to persist imported project:', e));
+    persistProjectForMode(normalized, activeMode).catch((e) =>
+      console.warn('Failed to persist imported project:', e)
+    );
 
+    setPast([]);
+    setFuture([]);
     setSelectedItemId(null);
     setSelectedMediaId(null);
     setActiveFolderId(null);
@@ -1630,12 +2196,12 @@ export function useProject() {
   
   const saveHistory = useCallback(() => {
     setPast((p) => {
-      const pNew = [...p, JSON.parse(JSON.stringify(project))];
+      const pNew = [...p, JSON.parse(JSON.stringify(projectRef.current))];
       if (pNew.length > 30) return pNew.slice(pNew.length - 30);
       return pNew;
     });
     setFuture([]);
-  }, [project]);
+  }, []);
 
   const undo = useCallback(() => {
     if (past.length === 0) return;
@@ -1656,28 +2222,36 @@ export function useProject() {
   }, [future, project]);
 
   const resetProject = useCallback(() => {
+    const activeMode = modeRef.current;
+    if (saveTimeoutRef.current) {
+      window.clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    isBuildInFlightRef.current = false;
+    sessionTokenRef.current += 1;
+
     if (audioPlayerRef.current) {
       audioPlayerRef.current.pause();
       audioPlayerRef.current.src = '';
     }
 
-    clearLocalProject().catch((e) => console.warn('Failed to clear local project from IndexedDB:', e));
+    const previousSnapshot = projectRef.current;
+    const freshProject = createInitialProjectForMode(activeMode);
+    revokeProjectMediaUrls(previousSnapshot);
 
-    setProject((prev) => {
-      if (prev.voiceover?.url) {
-        safeRevokeObjectURL(prev.voiceover.url);
-      }
-      for (const m of prev.media) {
-        if (m.nativePath) {
-          removeNativeMedia(m.nativePath);
-        }
-        if (m.url) {
-          safeRevokeObjectURL(m.url);
-        }
-      }
-      return createInitialProject();
-    });
+    const extraCandidateAssetIds = Array.from(collectProjectAssetIds(previousSnapshot));
+    clearProjectLocal(activeMode, extraCandidateAssetIds).catch((e) =>
+      console.warn('Failed to clear mode-scoped project from IndexedDB:', e)
+    );
+    for (const nativePath of collectProjectNativePaths(previousSnapshot)) {
+      safeRemoveNativeMedia(nativePath, activeMode).catch(() => {});
+    }
 
+    projectRef.current = freshProject;
+    setProject(freshProject);
+    setPast([]);
+    setFuture([]);
+    setLastSavedTime(null);
     setSelectedItemId(null);
     setSelectedMediaId(null);
     setActiveFolderId(null);
@@ -1690,16 +2264,19 @@ export function useProject() {
     setPreparationProgress(null);
     setPreparationError(null);
     setIsDirty(false);
+    isHydratingRef.current = false;
+    setIsHydrating(false);
   }, []);
 
   const toggleProjectFrame = useCallback((enabled?: boolean) => {
     setProject((prev) => {
-      const isCurrentlyEnabled = prev.frame?.enabled ?? true;
-      const nextEnabled = typeof enabled === 'boolean' ? enabled : !isCurrentlyEnabled;
+      const normalizedFrame = normalizeFrameConfig(prev.frame, prev.resolution);
+      const nextEnabled = typeof enabled === 'boolean' ? enabled : !normalizedFrame.enabled;
       return {
         ...prev,
         frame: {
-          ...(prev.frame || DEFAULT_BOLLYWOOD_FRAME),
+          ...DEFAULT_BOLLYWOOD_FRAME,
+          ...normalizedFrame,
           enabled: nextEnabled,
         },
         updatedAt: new Date().toISOString(),
@@ -1717,15 +2294,18 @@ export function useProject() {
     setIsDirty(true);
   }, []);
 
+  const resolvedFrame = normalizeFrameConfig(project.frame, project.resolution);
+
   return {
+    mode,
     undo,
     redo,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
     saveHistory,
     project,
-    frame: project.frame || DEFAULT_BOLLYWOOD_FRAME,
-    isFrameEnabled: project.frame?.enabled ?? true,
+    frame: resolvedFrame,
+    isFrameEnabled: resolvedFrame.enabled,
     folders: project.folders || [],
     activeFolderId,
     setActiveFolderId,
@@ -1763,6 +2343,7 @@ export function useProject() {
     preparationProgress,
     preparationError,
     prepareProject,
+    buildVideo,
     relinkSingleMediaAsset,
     relinkVoiceover,
     relinkMediaFiles,

@@ -7,8 +7,24 @@ import { ArrowLeft, MoreVertical,
 import { LongFormProject } from '../types/project';
 import {
   exportProjectToPortableJSON,
+  getProjectModeFromResolution,
+  HORIZONTAL_RESOLUTION,
   validateAndParseProjectJSON,
 } from '../engine/schema';
+
+export function getHeaderFormatBadge(project: Pick<LongFormProject, 'resolution'>): {
+  modeLabel: string;
+  resolutionText: string;
+  aspectRatio: '16:9' | '9:16';
+} {
+  const res = project.resolution || HORIZONTAL_RESOLUTION;
+  const isVertical = getProjectModeFromResolution(res) === 'vertical';
+  return {
+    modeLabel: isVertical ? 'Semantic Vertical' : 'Long-Form',
+    resolutionText: `${res.width}×${res.height}`,
+    aspectRatio: res.aspectRatio,
+  };
+}
 
 interface HeaderProps {
   onBack?: () => void;
@@ -53,12 +69,26 @@ export const Header: React.FC<HeaderProps> = ({ onBack,
         setAlertMessage('Failed to load project.');
         return;
       }
+
+      const currentMode = getProjectModeFromResolution(project.resolution);
+      const importedMode = getProjectModeFromResolution(parseResult.project.resolution);
+      if (importedMode !== currentMode) {
+        setAlertMessage(
+          importedMode === 'vertical'
+            ? 'This project is 9:16 Semantic Vertical. Open Semantic Vertical mode to load it.'
+            : 'This project is 16:9 Long-Form. Open Long-form Video mode to load it.'
+        );
+        return;
+      }
+
       onImportProject(parseResult.project);
       setIsMenuOpen(false);
     };
     reader.readAsText(file);
     e.target.value = '';
   };
+
+  const formatBadge = getHeaderFormatBadge(project);
 
   return (
     <header className="relative h-14 bg-editor-bg border-b border-editor-panelBorder px-4 flex items-center justify-between select-none z-30">
@@ -72,7 +102,15 @@ export const Header: React.FC<HeaderProps> = ({ onBack,
         )}
       </div>
 
-      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center gap-1.5"><div className="w-5 h-5 text-white"><AutoCutLogo className="w-full h-full" /></div><h1 className="text-lg font-black tracking-wider uppercase">AutoCut</h1></div>
+      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center">
+        <div className="flex items-center gap-1.5">
+          <div className="w-5 h-5 text-white"><AutoCutLogo className="w-full h-full" /></div>
+          <h1 className="text-lg font-black tracking-wider uppercase leading-none">AutoCut</h1>
+        </div>
+        <span className="text-[9px] font-semibold tracking-wider uppercase text-slate-400 leading-tight mt-0.5 whitespace-nowrap">
+          {formatBadge.modeLabel} · {formatBadge.resolutionText}
+        </span>
+      </div>
       
       <div className="relative">
         <button
@@ -108,7 +146,8 @@ export const Header: React.FC<HeaderProps> = ({ onBack,
                   const jsonStr = exportProjectToPortableJSON(project);
                   const blob = new Blob([jsonStr], { type: 'application/json' });
                   const url = URL.createObjectURL(blob);
-                  const safeName = project.name?.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'longform_project';
+                  const fallbackName = formatBadge.aspectRatio === '9:16' ? 'vertical_project' : 'longform_project';
+                  const safeName = project.name?.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_') || fallbackName;
                   const a = document.createElement('a');
                   a.href = url;
                   a.download = `${safeName}.longform.json`;

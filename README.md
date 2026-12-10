@@ -2,422 +2,186 @@
 
 **Turn clips into videos.**
 
-AutoCut is a unified AI-powered video editing application designed to transform raw footage into finished **long-form horizontal videos** and **short-form vertical videos** from a single workflow.
+AutoCut is an offline-first, AI-powered video editing application built for mobile (Android via Capacitor) and desktop web workflows. It transforms raw footage into **Long-form Horizontal (`16:9`)**, **Semantic Vertical (`9:16`)**, and **Shorts (`9:16`)** videos from one unified application.
 
-It combines automated media intelligence, transcription, timeline generation, video processing, caption rendering, editing controls, and final rendering into one application.
+It combines local speech transcription, computer-vision media analysis, semantic clip matching, automated draft timeline generation, aspect-aware framing, caption rendering, interactive timeline editing, and FFmpeg-based video export.
 
 ---
 
 ## What AutoCut Does
 
-AutoCut is built around two editing workflows.
+AutoCut provides **three** dedicated editing modes on the home screen:
 
-### Long-form Video
+### 1. Long-form Video (`16:9` Horizontal • AI Semantic Editing)
 
-A cinematic horizontal editing workflow designed for YouTube-style content.
+A landscape (`1920×1080`) voiceover-driven workflow designed for YouTube-style and documentary/storytelling content:
 
-AutoCut can process raw footage and assist with:
+* Automatic speech transcription (on-device Whisper on Android or local server worker)
+* Visual media analysis, scene descriptions, tags, and local OCR
+* Semantic voiceover-to-footage matching with folder & alias normalization
+* One-tap **Build my video** workflow (transcription → analysis → matching → automatic draft timeline)
+* Multi-track timeline editing (reorder, trim, split, replace/relink, undo/redo)
+* Interactive `16:9` preview with cover/contain framing, crop, pan, and zoom controls
+* Voiceover & audio mixing, optional frame overlays, and deterministic `1920×1080` FFmpeg rendering
 
-* Automatic transcription
-* Speech-aware timeline generation
-* Media analysis
-* Visual content understanding
-* Intelligent clip matching
-* Timeline beat generation
-* Shot segmentation
-* Automated editing workflows
-* Video rendering
-* Audio processing
-* Final 16:9 output
+### 2. Semantic Vertical (`9:16` Portrait • AI Semantic Editing)
 
-The goal is to reduce the amount of manual work required to turn hours of raw material into a structured video.
+AutoCut's full semantic AI editing engine adapted natively to vertical `1080×1920` video for Reels, Shorts, and TikTok—rather than a stripped-down manual editor:
 
-### Vertical Video
+* Full reuse of the semantic AI pipeline (transcription, vision analysis, OCR, MiniLM semantic matching, and beat-aware draft timeline generation)
+* Unified single-tap **Build my video** workflow with synchronous prepared-project commit and concurrency/cancellation guards
+* Portrait `9:16` preview canvas and aspect-aware transform geometry handling landscape, portrait, square, and image assets without stretching or black-border leakage in cover mode
+* Mathematically aligned preview framing and rendered FFmpeg/Python output geometry
+* Native Android FFmpeg and desktop Python rendering at `1080×1920` (including unassigned timeline black-gap parity)
+* Complete persistence, media blob, and undo/redo isolation from Long-form horizontal projects
 
-A dedicated 9:16 workflow for short-form content.
+### 3. Shorts (`9:16` Portrait • Manual Quick Edit)
 
-It includes:
+A fast, manual `1080×1920` single-video short-form editor focused on rapid cutting and styled captions:
 
-* Video trimming
-* Frame-accurate seeking
-* Interactive timeline editing
-* Automatic caption rendering
-* Manual caption control
-* Emoji rendering
-* Main and curiosity editing modes
-* Independent editing state
-* Transition handling
-* Video/audio enhancement
-* Final 1080×1920 rendering
-
-The vertical editor is designed around fast iteration: import footage, edit, preview, adjust, and render.
+* Video trimming, splitting, and interactive timeline controls
+* Frame-accurate seeking and playhead stepping
+* Automatic/manual multi-line caption composition with styling, emphasis colors, fonts, and emoji rendering
+* **Main** and **Curiosity** independent editing tabs (with Curiosity transition handling)
+* Crop/zoom framing controls and `1080×1920` export
 
 ---
 
 # Architecture
 
-AutoCut is not simply a video player with an FFmpeg button.
-
-The application combines multiple processing stages into a single editing pipeline.
+AutoCut shares core editing and rendering infrastructure while keeping semantic modes and manual Shorts cleanly structured:
 
 ```text
-                    ┌─────────────────────┐
-                    │      AutoCut        │
-                    │   Unified Editor    │
-                    └──────────┬──────────┘
-                               │
-              ┌────────────────┴────────────────┐
-              │                                 │
-      ┌───────▼────────┐              ┌─────────▼────────┐
-      │   Long-form    │              │     Vertical      │
-      │    Pipeline    │              │     Pipeline      │
-      └───────┬────────┘              └─────────┬─────────┘
-              │                                 │
-      ┌───────▼────────┐              ┌─────────▼─────────┐
-      │ Transcription  │              │ Timeline / Trim   │
-      ├────────────────┤              ├───────────────────┤
-      │ Media Analysis │              │ Caption Engine    │
-      ├────────────────┤              ├───────────────────┤
-      │ Shot Detection │              │ Emoji Rendering   │
-      ├────────────────┤              ├───────────────────┤
-      │ Beat Building  │              │ Video Processing  │
-      ├────────────────┤              ├───────────────────┤
-      │ Media Matching │              │ Audio Processing  │
-      └───────┬────────┘              └─────────┬─────────┘
-              │                                 │
-              └────────────────┬────────────────┘
-                               │
-                       ┌───────▼────────┐
-                       │ Render Engine  │
-                       └───────┬────────┘
-                               │
-                       ┌───────▼────────┐
-                       │ Finished Video │
-                       └────────────────┘
+                         ┌─────────────────────┐
+                         │       AutoCut        │
+                         │    Unified Home UI   │
+                         └──────────┬──────────┘
+                                    │
+          ┌─────────────────────────┼─────────────────────────┐
+          │                         │                         │
+┌─────────▼─────────┐   ┌───────────▼───────────┐   ┌─────────▼─────────┐
+│  Long-form Video  │   │   Semantic Vertical   │   │      Shorts       │
+│  16:9 (1920×1080) │   │   9:16 (1080×1920)    │   │  9:16 (1080×1920) │
+└─────────┬─────────┘   └───────────┬───────────┘   └─────────┬─────────┘
+          │                         │                         │
+          └────────────┬────────────┘                         │
+                       ▼                                      ▼
+          ┌─────────────────────────┐             ┌───────────────────────┐
+          │ Shared Semantic Editor  │             │     ShortsEditor      │
+          │  (LongFormEditor.tsx)   │             │  • Trim / Split       │
+          │ • Offline Transcription │             │  • Main / Curiosity   │
+          │ • Vision & OCR Analysis │             │  • Styled Captions    │
+          │ • Semantic Matching     │             │  • Emoji Overlay      │
+          │ • Draft Timeline Engine │             │  • Frame Stepping     │
+          │ • Aspect-Aware Framing  │             └───────────┬───────────┘
+          └────────────┬────────────┘                         │
+                       │                                      │
+                       └──────────────────┬───────────────────┘
+                                          ▼
+                       ┌──────────────────────────────────────┐
+                       │     Generalized Render Pipeline      │
+                       │  • Native Android FFmpeg (Gap-Aware) │
+                       │  • Desktop Python Render Engine      │
+                       └──────────────────┬───────────────────┘
+                                          ▼
+                               ┌─────────────────────┐
+                               │   Finished Video    │
+                               │ 1920×1080 | 1080×1920│
+                               └─────────────────────┘
 ```
 
 ---
 
 # AI & Media Intelligence
 
-The long-form workflow is built around automated understanding of the source material rather than treating every uploaded clip as a completely manual editing operation.
+Both **Long-form Video** and **Semantic Vertical** run on the same aspect-ratio-independent semantic engine:
 
-The processing pipeline can combine:
+**Voiceover Audio → Transcription → Visual & OCR Analysis → Entity & Folder Normalization → Semantic Matching → Draft Timeline Generation → Aspect-Aware Framing → FFmpeg Rendering**
 
-**Audio → transcription → timing information → semantic understanding → shot structure → timeline beats → media selection → rendering**
+This allows AutoCut to understand and assemble edits automatically:
 
-This allows AutoCut to reason about footage at multiple levels:
+* **What is being said and when:** Timed voiceover segments and word boundaries
+* **What each clip shows:** Representative keyframe extraction, captions/tags, and local OCR text
+* **How footage fits the narration:** Semantic similarity scoring, visual contrast/variety, and beat-aware clip durations
+* **One-tap build lifecycle:** Tapping **Build my video** on an untranscribed voiceover sequences preparation, commits updated project data synchronously, and generates the draft timeline in a single flow
 
-* What is being said
-* When it is being said
-* Where individual shots begin and end
-* Which footage belongs to a particular segment
-* How individual segments can be arranged into a coherent timeline
-
-This architecture makes it possible to build increasingly automated editing workflows without replacing the underlying editor.
+On Android, inference runs locally on-device via native Capacitor plugins (`NativeWhisper`, `NativeBlip`, `NativeMiniLM`, and `NativeFFmpeg`), with local Python worker scripts available under `server/` for desktop development and rendering.
 
 ---
 
-# Video Processing
+# Framing & Video Processing
 
-AutoCut uses a dedicated video-processing layer for operations such as:
+AutoCut processes video edits non-destructively from normalized project state and generates final media only at export time:
 
-* Trimming
-* Cutting
-* Scaling
-* Cropping
-* Overlay composition
-* Caption composition
-* Audio processing
-* Video enhancement
-* Format conversion
-* Final rendering
-
-Processing is performed as a deterministic pipeline rather than modifying source media destructively.
-
-The editor maintains the user's editing state and generates the final media only when rendering is requested.
+* **Supported Resolutions:** Strict format validation for **Horizontal (`1920×1080`, `16:9`)** and **Semantic Vertical (`1080×1920`, `9:16`)**, with legacy projects missing `resolution` defaulting safely to `16:9`
+* **Aspect-Aware Crop & Pan Geometry:** Handles landscape, portrait, square, and image inputs across both `16:9` and `9:16` targets using shared framing calculations (`cover`, `contain`, `custom`, scale, and normalized pan bounds)
+* **Preview/Render Parity:** Preview canvas transforms in `PreviewCanvas` mirror the FFmpeg and Python renderers (`renderFraming` and `ffmpegBuilder`) so exported framing matches what you edit
+* **Audio, Overlays & Gap Handling:** Supports voiceover mixing, configurable frame overlays, and deterministic black filler segments for unassigned timeline gaps across both native Android FFmpeg and desktop Python rendering
 
 ---
 
-# Caption Rendering
+# Caption Rendering (Shorts Mode)
 
-Captions are treated as part of the rendering system rather than simple HTML text placed over a video preview.
+In **Shorts**, captions are composed for final rendering rather than treated only as ephemeral preview markup:
 
-The vertical renderer supports:
-
-* Automatic text wrapping
-* Manual line breaks
-* Multi-line captions
-* Per-segment styling
-* Conditional emphasis
-* Color-based emphasis
-* Caption positioning
-* Font selection
-* Emoji rendering
-* Final-resolution composition
-
-This allows the preview/editor state and the final rendered video to remain separate.
-
-The preview is used for editing and interaction.
-
-The renderer produces the actual finished composition.
+* Automatic text wrapping and manual line breaks
+* Multi-line captions with per-segment styling
+* Conditional and color-based word emphasis
+* Caption positioning, font selection, and emoji rendering
+* Final `1080×1920` composition output
 
 ---
 
-# Timeline Engine
+# Editing State & Persistence Isolation
 
-The vertical editor includes an interactive timeline designed for frame-level control.
+AutoCut isolates editing state across every mode so projects never collide or overwrite each other:
 
-Users can:
+### Long-form vs. Semantic Vertical Isolation
+* **Independent Project Records:** Stored under separate IndexedDB keys (`current_project` for `16:9` horizontal and `current_vertical_project` for `9:16` semantic vertical)
+* **Scoped Media & Safe Cleanup:** Vertical media blobs use mode-scoped keys (`vertical::`), and resetting or clearing one semantic mode only cleans up blobs/native paths exclusively owned by that mode
+* **Mode & Lifecycle Guards:** Cross-mode JSON import validation, mode-isolated undo/redo history (`zundo`), session tokens, and in-flight async guards prevent stale operations from leaking across mode switches
+* **Backward Compatibility:** Legacy `16:9` project files without explicit resolution metadata load seamlessly as horizontal projects
 
-* Click anywhere on the timeline to seek
-* Move the playhead instantly
-* Step forward by one frame
-* Step backward by one frame
-* Hold frame controls for continuous seeking
-* Resume playback from a new position
-* Preserve playback state when seeking
-* Clamp seeking to the media duration
-
-Seeking is handled through a dedicated request/seek state mechanism rather than repeatedly performing uncontrolled media seeks.
-
-The result is responsive timeline interaction without introducing a second, disconnected seek bar.
-
----
-
-# Editing State Isolation
-
-AutoCut's editing workflows maintain independent state for different editing modes.
-
-For vertical editing, **Main** and **Curiosity** operate independently.
-
-Each mode can maintain its own:
-
-* Video
-* Caption
-* Emoji
-* Trim state
-* Timeline position
-* Editing state
-* Rendering behavior
-
-This prevents changes made in one editing workflow from unexpectedly affecting another.
-
-Curiosity editing additionally supports intentional black-screen transitions between its media segments.
-
----
-
-# Rendering Pipeline
-
-The final output is generated through a dedicated rendering pipeline.
-
-A simplified rendering flow is:
-
-```text
-Source Media
-     │
-     ▼
-Trim / Cut
-     │
-     ▼
-Transform / Scale
-     │
-     ▼
-Caption Composition
-     │
-     ▼
-Emoji / Branding
-     │
-     ▼
-Audio Processing
-     │
-     ▼
-Video Enhancement
-     │
-     ▼
-Final Encode
-     │
-     ▼
-Finished Video
-```
-
-The rendering system is designed so that editing operations can be composed into a predictable final output rather than relying on destructive modifications to the original media.
+### Shorts Isolation
+* **Main** and **Curiosity** operate independently inside `ShortsEditor`, maintaining separate captions, fonts, trim/segment state, and transition behavior without touching semantic Long-form or Semantic Vertical data
 
 ---
 
 # Output Formats
 
-### Long-form
-
-**16:9 horizontal video**
-
-Designed for cinematic and YouTube-style content.
-
-### Vertical
-
-**9:16 video**
-
-Designed for:
-
-* YouTube Shorts
-* Instagram Reels
-* TikTok
-* Other vertical-video platforms
-
-The application keeps these workflows inside the same product instead of requiring separate editing applications.
-
----
-
-# Design Philosophy
-
-AutoCut is intentionally focused on reducing unnecessary editing friction.
-
-The product follows a few principles:
-
-**One application.**
-
-Long-form and vertical editing belong in the same workflow.
-
-**Automation where it matters.**
-
-Repetitive editing tasks should be handled automatically whenever possible.
-
-**Creative control remains with the creator.**
-
-Automation should assist the editor, not hide the editing process.
-
-**Fast interaction.**
-
-Timeline operations, preview controls, trimming, and seeking should feel immediate.
-
-**Non-destructive workflow.**
-
-Source footage should remain separate from generated output.
+| Mode | Target Resolution | Aspect Ratio | Editing Workflow |
+| --- | --- | --- | --- |
+| **Long-form Video** | `1920×1080` | `16:9` Horizontal | Voiceover + AI semantic assembly & full timeline editor |
+| **Semantic Vertical** | `1080×1920` | `9:16` Portrait | Voiceover + AI semantic assembly & full timeline editor |
+| **Shorts** | `1080×1920` | `9:16` Portrait | Fast manual quick edit, captions, emojis & Main/Curiosity modes |
 
 ---
 
 # Technology
 
-AutoCut combines a web-based editing interface with dedicated media-processing and AI components.
-
-The architecture includes:
-
-* Modern browser-based editor UI
-* Local media processing
-* Video/audio processing pipelines
-* Speech transcription
-* Computer-vision-based media analysis
-* Semantic media matching
-* Timeline generation
-* Automated rendering
-* Client-side application state
-* Persistent editor state
-* AI-assisted content generation
-
-The system is intentionally modular so individual processing stages can evolve independently without requiring the editor itself to be rewritten.
+* **Frontend & State:** React 18, TypeScript, Vite, Tailwind CSS, Lucide Icons, Zundo (`undo`/`redo`), IndexedDB
+* **Mobile Runtime & Native Plugins:** Capacitor 8 (Android), `@capawesome/capacitor-file-picker`, `@capacitor/filesystem`, `@richardaware74/capacitor-ffmpeg-kit`, local `NativeWhisper`, `NativeBlip`, `NativeMiniLM`, and `NativeFFmpeg` plugins
+* **Desktop Processing Workers (`server/`):** Local Python transcription, vision, semantic matching, and FFmpeg render engine
+* **Testing:** Vitest unit & integration suites (`src/**/*.test.ts`) and Python worker tests (`server/test_*.py`)
 
 ---
 
 # Project Structure
 
-The repository contains the application and its supporting processing components.
-
-At a high level:
-
 ```text
 AutoCut/
-│
-├── frontend / editor
-│   ├── Editing interface
-│   ├── Timeline
-│   ├── Preview
-│   ├── Caption controls
-│   └── Rendering controls
-│
-├── video processing
-│   ├── Video operations
-│   ├── Audio processing
-│   ├── Composition
-│   └── Rendering
-│
-├── AI / media intelligence
-│   ├── Transcription
-│   ├── Vision analysis
-│   ├── Media matching
-│   └── Timeline generation
-│
-└── supporting services
-    └── Processing workers
+├── src/
+│   ├── App.tsx                  # Mode selection (Long-form, Semantic Vertical, Shorts)
+│   ├── LongFormEditor.tsx       # Shared semantic editor (configured for horizontal or vertical)
+│   ├── ShortsEditor.tsx         # Manual 9:16 Shorts editor (Main / Curiosity, captions, trim/split)
+│   ├── components/              # PreviewCanvas, Header, RenderModal, RelinkModal, Timeline, etc.
+│   ├── engine/                  # Schema, framing, validation, persistence, AI pipeline, FFmpeg builders
+│   ├── platform/                # Android media & native/worker render dispatch
+│   ├── state/                   # Mode-aware project store & buildVideo workflow orchestration
+│   └── types/                   # Project, resolution, framing, media, and timeline TypeScript types
+├── android/                     # Capacitor Android host & native AI/FFmpeg integration
+└── server/                      # Local Python workers (transcribe, vision, matching, render_engine)
 ```
-
-The exact internal implementation may evolve as AutoCut develops.
-
----
-
-# Performance Philosophy
-
-AutoCut is designed around the idea that the editor should remain lightweight while computationally expensive operations are isolated into processing stages.
-
-Interactive operations such as:
-
-* Seeking
-* Timeline navigation
-* Caption editing
-* Trimming
-* Preview control
-
-are kept separate from heavier operations such as:
-
-* Transcription
-* Vision analysis
-* Media matching
-* Rendering
-* Encoding
-
-This separation allows the editing experience to remain responsive while heavier processing occurs independently.
-
----
-
-# Why AutoCut?
-
-Traditional video production often requires multiple disconnected tools:
-
-```text
-Video Editor
-     +
-Transcription Tool
-     +
-AI Tool
-     +
-Caption Tool
-     +
-Media Search
-     +
-Video Converter
-     +
-Rendering Pipeline
-```
-
-AutoCut is built around bringing these stages together.
-
-```text
-                 ┌───────────────┐
-                 │    AutoCut     │
-                 └───────┬───────┘
-                         │
-       ┌─────────────────┼─────────────────┐
-       │                 │                 │
-   Long-form         Vertical          AI / Media
-     Editing          Editing          Intelligence
-       │                 │                 │
-       └─────────────────┼─────────────────┘
-                         │
-                    Final Video
-```
-
-The objective is simple:
-
-**Raw footage in. Finished video out.**
 
 ---
 
@@ -433,11 +197,9 @@ Email: `isahilsaleem@gmail.com`
 
 ## Project Status
 
-**AutoCut v1.0**
+**AutoCut v1.0 (with Semantic Vertical)**
 
-The current release represents the first stable unified version of the AutoCut editing platform.
-
-Development continues as new editing, automation, AI, and media-processing capabilities are added.
+AutoCut unifies **Long-form Video (`16:9`)**, **Semantic Vertical (`9:16`)**, and **Shorts (`9:16`)** into one offline-first application with shared semantic intelligence, mode-isolated persistence, and resolution-aware rendering.
 
 ---
 
@@ -446,4 +208,3 @@ Development continues as new editing, automation, AI, and media-processing capab
 AutoCut is released under the MIT License. You are free to use, modify, distribute, and build upon the project, including for commercial purposes, subject to the terms of the license.
 
 Copyright © 2026 Sahil Saleem
-

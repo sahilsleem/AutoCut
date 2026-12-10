@@ -59,6 +59,7 @@ export const RelinkModal: React.FC<RelinkModalProps> = ({
   );
 
   const totalUnlinkedCount = unlinkedMedia.length + (isVoiceoverUnlinked ? 1 : 0);
+  const projectAspectLabel = project?.resolution?.aspectRatio || '16:9';
 
   const handleBatchSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -157,7 +158,7 @@ export const RelinkModal: React.FC<RelinkModalProps> = ({
                   </span>
                   <p className="mt-0.5 text-slate-300/80 leading-relaxed">
                     This project was imported from portable JSON. Select your local folder or files to reconnect them.
-                    All transcripts, clip timings, and 16:9 framing transforms will be preserved exactly.
+                    All transcripts, clip timings, and {projectAspectLabel} framing transforms will be preserved exactly.
                   </p>
                 </div>
               </div>

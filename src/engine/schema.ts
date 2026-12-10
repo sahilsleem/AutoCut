@@ -1,8 +1,103 @@
-import { LongFormProject, TransformState, CropRect } from '../types/project';
+import { LongFormProject, ProjectFrameConfig, ProjectMode, ProjectResolution, TransformState, CropRect } from '../types/project';
 
 export const TARGET_ASPECT_RATIO = 16 / 9; // ~1.7777777777777777
+export const VERTICAL_ASPECT_RATIO = 9 / 16; // 0.5625
 export const DEFAULT_CANVAS_WIDTH = 1920;
 export const DEFAULT_CANVAS_HEIGHT = 1080;
+
+export const HORIZONTAL_RESOLUTION: ProjectResolution = {
+  width: 1920,
+  height: 1080,
+  aspectRatio: '16:9',
+};
+
+export const VERTICAL_RESOLUTION: ProjectResolution = {
+  width: 1080,
+  height: 1920,
+  aspectRatio: '9:16',
+};
+
+/**
+ * Infers the editing mode ('horizontal' | 'vertical') from a project resolution.
+ * Defaults to 'horizontal' for legacy projects missing a resolution.
+ */
+export function getProjectModeFromResolution(
+  resolution?: Partial<ProjectResolution> | null
+): ProjectMode {
+  if (!resolution) {
+    return 'horizontal';
+  }
+  if (
+    resolution.aspectRatio === '9:16' ||
+    (resolution.width === 1080 && resolution.height === 1920)
+  ) {
+    return 'vertical';
+  }
+  return 'horizontal';
+}
+
+/**
+ * Returns the canonical ProjectResolution for a given ProjectMode.
+ */
+export function getResolutionForMode(mode: ProjectMode): ProjectResolution {
+  return mode === 'vertical' ? { ...VERTICAL_RESOLUTION } : { ...HORIZONTAL_RESOLUTION };
+}
+
+/**
+ * Returns the numeric aspect ratio (width / height) for a ProjectResolution, defaulting to 16:9.
+ */
+export function getResolutionAspectRatio(resolution?: Pick<ProjectResolution, 'width' | 'height'>): number {
+  if (!resolution || !resolution.width || !resolution.height) {
+    return TARGET_ASPECT_RATIO;
+  }
+  return resolution.width / resolution.height;
+}
+
+/**
+ * Validates that a resolution object matches one of the supported project formats (1920x1080 or 1080x1920).
+ */
+export function validateSupportedResolution(rawResolution: unknown): {
+  resolution: ProjectResolution | null;
+  error?: string;
+} {
+  if (!rawResolution || typeof rawResolution !== 'object') {
+    return {
+      resolution: null,
+      error: 'Project resolution must be 1920x1080 (16:9) or 1080x1920 (9:16).',
+    };
+  }
+
+  const { width, height, aspectRatio } = rawResolution as {
+    width?: unknown;
+    height?: unknown;
+    aspectRatio?: unknown;
+  };
+
+  if (width === 1920 && height === 1080) {
+    if (aspectRatio !== undefined && aspectRatio !== '16:9') {
+      return {
+        resolution: null,
+        error: `Invalid aspect ratio "${String(aspectRatio)}" for 1920x1080 resolution (expected "16:9").`,
+      };
+    }
+    return { resolution: { ...HORIZONTAL_RESOLUTION } };
+  }
+
+  if (width === 1080 && height === 1920) {
+    if (aspectRatio !== undefined && aspectRatio !== '9:16') {
+      return {
+        resolution: null,
+        error: `Invalid aspect ratio "${String(aspectRatio)}" for 1080x1920 resolution (expected "9:16").`,
+      };
+    }
+    return { resolution: { ...VERTICAL_RESOLUTION } };
+  }
+
+  return {
+    resolution: null,
+    error: 'Project resolution must be 1920x1080 (16:9) or 1080x1920 (9:16).',
+  };
+}
 
 /**
  * Classifies an aspect ratio into standard video editing labels.
@@ -34,19 +129,24 @@ export function classifyAspectRatio(width: number, height: number): { ratio: num
 }
 
 /**
- * Calculates initial 16:9 normalized crop box for a given media aspect ratio.
+ * Calculates initial normalized crop box for a given media aspect ratio and target aspect ratio.
  */
-export function calculateDefault16x9Crop(mediaWidth?: number, mediaHeight?: number): CropRect {
+export function calculateDefaultCrop(
+  mediaWidth?: number,
+  mediaHeight?: number,
+  targetAspectRatio: number = TARGET_ASPECT_RATIO
+): CropRect {
   if (!mediaWidth || !mediaHeight) {
     return { x: 0, y: 0, width: 1, height: 1 };
   }
 
+  const safeTargetRatio = targetAspectRatio > 0 ? targetAspectRatio : TARGET_ASPECT_RATIO;
   const mediaRatio = mediaWidth / mediaHeight;
 
-  if (Math.abs(mediaRatio - TARGET_ASPECT_RATIO) < 0.01) {
+  if (Math.abs(mediaRatio - safeTargetRatio) < 0.01) {
     return { x: 0, y: 0, width: 1, height: 1 };
-  } else if (mediaRatio > TARGET_ASPECT_RATIO) {
-    const cropWidth = TARGET_ASPECT_RATIO / mediaRatio;
+  } else if (mediaRatio > safeTargetRatio) {
+    const cropWidth = safeTargetRatio / mediaRatio;
     const cropX = (1 - cropWidth) / 2;
     return {
       x: Math.max(0, cropX),
@@ -55,7 +155,7 @@ export function calculateDefault16x9Crop(mediaWidth?: number, mediaHeight?: numb
       height: 1,
     };
   } else {
-    const cropHeight = mediaRatio / TARGET_ASPECT_RATIO;
+    const cropHeight = mediaRatio / safeTargetRatio;
     const cropY = (1 - cropHeight) / 2;
     return {
       x: 0,
@@ -67,27 +167,36 @@ export function calculateDefault16x9Crop(mediaWidth?: number, mediaHeight?: numb
 }
 
 /**
+ * Backward-compatible 16:9 wrapper for calculateDefaultCrop.
+ */
+export function calculateDefault16x9Crop(mediaWidth?: number, mediaHeight?: number): CropRect {
+  return calculateDefaultCrop(mediaWidth, mediaHeight, TARGET_ASPECT_RATIO);
+}
+
+/**
  * Calculates allowable pan limits to ensure no invalid empty/black borders
- * are exposed in 'cover' fit mode.
+ * are exposed in 'cover' fit mode for the target aspect ratio.
  */
 export function calculatePanBounds(
   mediaWidth: number,
   mediaHeight: number,
   scale: number,
-  _fitMode: 'cover' | 'contain' | 'custom' = 'cover'
+  _fitMode: 'cover' | 'contain' | 'custom' = 'cover',
+  targetAspectRatio: number = TARGET_ASPECT_RATIO
 ): { minX: number; maxX: number; minY: number; maxY: number } {
+  const safeTargetRatio = targetAspectRatio > 0 ? targetAspectRatio : TARGET_ASPECT_RATIO;
   const safeScale = Math.max(1.0, scale || 1.0);
-  const sourceRatio = (mediaWidth && mediaHeight && mediaHeight > 0) ? mediaWidth / mediaHeight : TARGET_ASPECT_RATIO;
+  const sourceRatio = (mediaWidth && mediaHeight && mediaHeight > 0) ? mediaWidth / mediaHeight : safeTargetRatio;
 
   let excessX = 0;
   let excessY = 0;
 
-  if (sourceRatio >= TARGET_ASPECT_RATIO) {
-    const widthMultiplier = (sourceRatio / TARGET_ASPECT_RATIO) * safeScale;
+  if (sourceRatio >= safeTargetRatio) {
+    const widthMultiplier = (sourceRatio / safeTargetRatio) * safeScale;
     excessX = Math.max(0, (widthMultiplier - 1) / 2) * 100;
     excessY = Math.max(0, (safeScale - 1) / 2) * 100;
   } else {
-    const heightMultiplier = (TARGET_ASPECT_RATIO / sourceRatio) * safeScale;
+    const heightMultiplier = (safeTargetRatio / sourceRatio) * safeScale;
     excessX = Math.max(0, (safeScale - 1) / 2) * 100;
     excessY = Math.max(0, (heightMultiplier - 1) / 2) * 100;
   }
@@ -100,8 +209,12 @@ export function calculatePanBounds(
   };
 }
 
-export function createDefaultTransform(mediaWidth?: number, mediaHeight?: number): TransformState {
-  const defaultCrop = calculateDefault16x9Crop(mediaWidth, mediaHeight);
+export function createDefaultTransform(
+  mediaWidth?: number,
+  mediaHeight?: number,
+  targetAspectRatio: number = TARGET_ASPECT_RATIO
+): TransformState {
+  const defaultCrop = calculateDefaultCrop(mediaWidth, mediaHeight, targetAspectRatio);
   return {
     x: 0,
     y: 0,
@@ -118,24 +231,69 @@ export const DEFAULT_BOLLYWOOD_FRAME = {
   src: '/assets/frames/pip.png',
 };
 
-export function createInitialProject(name: string = 'Untitled LongForm Project'): LongFormProject {
+/**
+ * Normalizes project frame configuration, preventing 16:9 overlay defaults on 9:16 projects.
+ */
+export function normalizeFrameConfig(
+  rawFrame: Partial<ProjectFrameConfig> | undefined,
+  resolution: ProjectResolution
+): ProjectFrameConfig {
+  if (resolution.aspectRatio === '9:16') {
+    if (!rawFrame) {
+      return { enabled: false };
+    }
+    return {
+      enabled: typeof rawFrame.enabled === 'boolean' ? rawFrame.enabled : false,
+      ...(rawFrame.id ? { id: rawFrame.id } : {}),
+      ...(rawFrame.name ? { name: rawFrame.name } : {}),
+      ...(rawFrame.src ? { src: rawFrame.src } : {}),
+    };
+  }
+
+  return rawFrame
+    ? {
+        enabled: typeof rawFrame.enabled === 'boolean' ? rawFrame.enabled : true,
+        id: rawFrame.id || DEFAULT_BOLLYWOOD_FRAME.id,
+        name: rawFrame.name || DEFAULT_BOLLYWOOD_FRAME.name,
+        src: rawFrame.src || DEFAULT_BOLLYWOOD_FRAME.src,
+      }
+    : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true };
+}
+
+export function createInitialProject(
+  name: string = 'Untitled LongForm Project',
+  resolution: ProjectResolution = HORIZONTAL_RESOLUTION
+): LongFormProject {
+  const resolvedResolution: ProjectResolution =
+    resolution.aspectRatio === '9:16' ? { ...VERTICAL_RESOLUTION } : { ...HORIZONTAL_RESOLUTION };
+
   return {
     version: '1.0',
     id: `proj_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
     name,
-    resolution: {
-      width: 1920,
-      height: 1080,
-      aspectRatio: '16:9',
-    },
+    resolution: resolvedResolution,
     fps: 30,
     timeline: [],
     media: [],
     folders: [],
-    frame: { ...DEFAULT_BOLLYWOOD_FRAME },
+    frame: resolvedResolution.aspectRatio === '9:16'
+      ? { enabled: false }
+      : { ...DEFAULT_BOLLYWOOD_FRAME },
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Creates an initial project configured for the specified ProjectMode ('horizontal' | 'vertical').
+ */
+export function createInitialProjectForMode(
+  mode: ProjectMode = 'horizontal',
+  name?: string
+): LongFormProject {
+  const defaultName =
+    mode === 'vertical' ? 'Untitled Vertical Project' : 'Untitled LongForm Project';
+  return createInitialProject(name ?? defaultName, getResolutionForMode(mode));
 }
 
 /**
@@ -407,12 +565,7 @@ export function exportProjectToPortableJSON(project: LongFormProject): string {
       folders: project.folders || [],
       timeline: sanitizedTimeline,
       voiceover: sanitizedVoiceover,
-      frame: project.frame ? {
-        enabled: typeof project.frame.enabled === 'boolean' ? project.frame.enabled : true,
-        id: project.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-        name: project.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-        src: project.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-      } : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true },
+      frame: normalizeFrameConfig(project.frame, project.resolution),
       createdAt: project.createdAt,
       updatedAt: project.updatedAt,
     },
@@ -459,8 +612,14 @@ export function validateAndParseProjectJSON(jsonString: string): ParseProjectRes
     errors.push('Missing or invalid project "id".');
   }
 
-  if (!proj.resolution || proj.resolution.width !== 1920 || proj.resolution.height !== 1080) {
-    errors.push('Project resolution must be 1920x1080 (16:9).');
+  let parsedResolution: ProjectResolution = { ...HORIZONTAL_RESOLUTION };
+  if (proj.resolution !== undefined && proj.resolution !== null) {
+    const resCheck = validateSupportedResolution(proj.resolution);
+    if (!resCheck.resolution) {
+      errors.push(resCheck.error || 'Project resolution must be 1920x1080 (16:9) or 1080x1920 (9:16).');
+    } else {
+      parsedResolution = resCheck.resolution;
+    }
   }
 
   if (typeof proj.fps !== 'number' || proj.fps <= 0) {
@@ -815,24 +974,13 @@ export function validateAndParseProjectJSON(jsonString: string): ParseProjectRes
     id: proj.id,
     name: proj.name || 'Untitled Project',
     description: proj.description,
-    resolution: {
-      width: 1920,
-      height: 1080,
-      aspectRatio: '16:9',
-    },
+    resolution: parsedResolution,
     fps: proj.fps || 30,
     media: parsedMedia,
     folders: parsedFolders,
     voiceover: parsedVoiceover,
     timeline: parsedTimeline,
-    frame: proj.frame
-      ? {
-          enabled: typeof proj.frame.enabled === 'boolean' ? proj.frame.enabled : true,
-          id: proj.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-          name: proj.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-          src: proj.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-        }
-      : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true },
+    frame: normalizeFrameConfig(proj.frame, parsedResolution),
     createdAt: proj.createdAt || new Date().toISOString(),
     updatedAt: proj.updatedAt || new Date().toISOString(),
   };

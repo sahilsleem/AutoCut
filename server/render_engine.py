@@ -22,6 +22,39 @@ TARGET_HEIGHT = 1080
 TARGET_FPS = 30
 TARGET_ASPECT = 16.0 / 9.0
 
+SUPPORTED_RESOLUTIONS = {
+    (1920, 1080): "16:9",
+    (1080, 1920): "9:16",
+}
+
+
+def resolve_project_resolution(project_data: Dict[str, Any]) -> Tuple[int, int, str]:
+    """
+    Resolves and validates target output resolution (width, height, aspectRatio) from project_data.
+    Preserves legacy horizontal default (1920x1080, 16:9) when resolution is omitted.
+    """
+    raw_res = project_data.get("resolution") if isinstance(project_data, dict) else None
+    if raw_res is None:
+        return TARGET_WIDTH, TARGET_HEIGHT, "16:9"
+
+    if not isinstance(raw_res, dict):
+        raise ValueError("Project resolution must be 1920x1080 (16:9) or 1080x1920 (9:16).")
+
+    width = raw_res.get("width")
+    height = raw_res.get("height")
+    aspect_ratio = raw_res.get("aspectRatio")
+
+    expected_aspect = SUPPORTED_RESOLUTIONS.get((width, height))
+    if not expected_aspect:
+        raise ValueError("Project resolution must be 1920x1080 (16:9) or 1080x1920 (9:16).")
+
+    if aspect_ratio is not None and aspect_ratio != expected_aspect:
+        raise ValueError(
+            f'Invalid aspect ratio "{aspect_ratio}" for {width}x{height} resolution (expected "{expected_aspect}").'
+        )
+
+    return int(width), int(height), expected_aspect
+
 
 def get_media_dimensions(
     file_path: str,
@@ -114,23 +147,27 @@ def calculate_clip_geometry(
     scale: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
+    target_width: int = TARGET_WIDTH,
+    target_height: int = TARGET_HEIGHT,
 ) -> Tuple[int, int, int, int]:
     """
     Calculates the exact scaled dimensions (scaled_w, scaled_h) and top-left placement coordinates (pos_x, pos_y)
-    relative to a 1920x1080 canvas for the specified fit mode, scale multiplier, and pan offsets.
-    
+    relative to a target_width x target_height canvas for the specified fit mode, scale multiplier, and pan offsets.
+
     Guarantees 100% aspect ratio preservation (uniform scaling factor applied to both W and H)
     and mathematical parity with PreviewCanvas.tsx.
-    
+
     Returns:
         (scaled_w, scaled_h, pos_x, pos_y)
     """
-    if src_width <= 0 or src_height <= 0:
-        src_width, src_height = TARGET_WIDTH, TARGET_HEIGHT
+    out_w = target_width if target_width and target_width > 0 else TARGET_WIDTH
+    out_h = target_height if target_height and target_height > 0 else TARGET_HEIGHT
 
-    # Base scale factor: uniform scale to ensure the source completely covers the 16:9 output window
-    # (Identical to PreviewCanvas.tsx: sourceRatio < 16/9 fills 1920 width; sourceRatio >= 16/9 fills 1080 height)
-    base_scale = max(TARGET_WIDTH / src_width, TARGET_HEIGHT / src_height)
+    if src_width <= 0 or src_height <= 0:
+        src_width, src_height = out_w, out_h
+
+    # Base scale factor: uniform scale to ensure the source completely covers the target output window
+    base_scale = max(out_w / src_width, out_h / src_height)
 
     # Apply user zoom multiplier uniformly to both dimensions
     user_scale = max(1.0, float(scale) if scale else 1.0)
@@ -140,12 +177,12 @@ def calculate_clip_geometry(
     scaled_w = max(2, int(round((src_width * total_scale) / 2.0) * 2))
     scaled_h = max(2, int(round((src_height * total_scale) / 2.0) * 2))
 
-    # Center placement plus pan offsets (pan_x / pan_y are percentages of the 16:9 output frame)
-    delta_x = TARGET_WIDTH * (float(pan_x or 0.0) / 100.0)
-    delta_y = TARGET_HEIGHT * (float(pan_y or 0.0) / 100.0)
+    # Center placement plus pan offsets (pan_x / pan_y are percentages of the target output frame)
+    delta_x = out_w * (float(pan_x or 0.0) / 100.0)
+    delta_y = out_h * (float(pan_y or 0.0) / 100.0)
 
-    pos_x = int(round((TARGET_WIDTH - scaled_w) / 2.0 + delta_x))
-    pos_y = int(round((TARGET_HEIGHT - scaled_h) / 2.0 + delta_y))
+    pos_x = int(round((out_w - scaled_w) / 2.0 + delta_x))
+    pos_y = int(round((out_h - scaled_h) / 2.0 + delta_y))
 
     return scaled_w, scaled_h, pos_x, pos_y
 
@@ -156,21 +193,33 @@ def calculate_clip_crop_params(
     scale: float = 1.0,
     pan_x: float = 0.0,
     pan_y: float = 0.0,
+    target_width: int = TARGET_WIDTH,
+    target_height: int = TARGET_HEIGHT,
 ) -> Dict[str, int]:
     """
     Calculates scaled dimensions and crop coordinates for direct scale+crop filter generation.
     """
+    out_w = target_width if target_width and target_width > 0 else TARGET_WIDTH
+    out_h = target_height if target_height and target_height > 0 else TARGET_HEIGHT
+
     scaled_w, scaled_h, pos_x, pos_y = calculate_clip_geometry(
-        src_width, src_height, fit_mode="cover", scale=scale, pan_x=pan_x, pan_y=pan_y
+        src_width,
+        src_height,
+        fit_mode="cover",
+        scale=scale,
+        pan_x=pan_x,
+        pan_y=pan_y,
+        target_width=out_w,
+        target_height=out_h,
     )
-    delta_x = TARGET_WIDTH * (float(pan_x or 0.0) / 100.0)
-    delta_y = TARGET_HEIGHT * (float(pan_y or 0.0) / 100.0)
+    delta_x = out_w * (float(pan_x or 0.0) / 100.0)
+    delta_y = out_h * (float(pan_y or 0.0) / 100.0)
 
-    raw_crop_x = int(round((scaled_w - TARGET_WIDTH) / 2.0 - delta_x))
-    raw_crop_y = int(round((scaled_h - TARGET_HEIGHT) / 2.0 - delta_y))
+    raw_crop_x = int(round((scaled_w - out_w) / 2.0 - delta_x))
+    raw_crop_y = int(round((scaled_h - out_h) / 2.0 - delta_y))
 
-    crop_x = max(0, min(max(0, scaled_w - TARGET_WIDTH), raw_crop_x))
-    crop_y = max(0, min(max(0, scaled_h - TARGET_HEIGHT), raw_crop_y))
+    crop_x = max(0, min(max(0, scaled_w - out_w), raw_crop_x))
+    crop_y = max(0, min(max(0, scaled_h - out_h), raw_crop_y))
 
     return {
         "scaled_w": scaled_w,
@@ -182,6 +231,22 @@ def calculate_clip_crop_params(
     }
 
 
+def _build_black_gap_cmd(duration: float, target_width: int, target_height: int, out_path: str) -> List[str]:
+    return [
+        "ffmpeg",
+        "-y",
+        "-f", "lavfi",
+        "-i", f"color=c=black:s={target_width}x{target_height}:r={TARGET_FPS}:d={duration}",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+        "-r", str(TARGET_FPS),
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+
+
 def render_project(
     project_data: Dict[str, Any],
     media_file_map: Dict[str, str],
@@ -190,18 +255,11 @@ def render_project(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Renders a complete LongFormAI project into a 1920x1080 30fps MP4 video.
-    
-    Args:
-        project_data: The project dictionary containing timeline, media assets, etc.
-        media_file_map: Dictionary mapping media asset IDs to local file paths.
-        voiceover_path: Optional path to the master voiceover audio file.
-        output_mp4_path: Path where the rendered MP4 will be saved.
-        progress_callback: Optional callback reporting (percentage 0-100, message).
-        
-    Returns:
-        Dict with render metadata and status.
+    Renders a complete LongFormAI project into a 30fps MP4 video at the project's target resolution.
+    Supports 1920x1080 (16:9) and 1080x1920 (9:16).
     """
+    target_w, target_h, target_aspect = resolve_project_resolution(project_data)
+
     if progress_callback:
         progress_callback(5.0, "Preparing timeline and verifying media files...")
         
@@ -291,20 +349,8 @@ def render_project(
                     pct = 10.0 + (idx / total_segments) * 60.0
                     progress_callback(pct, f"Rendering gap segment {idx+1}/{total_segments} ({dur:.2f}s)...")
                     
-                # Render neutral 16:9 black video segment with zero-based timestamp
-                cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-f", "lavfi",
-                    "-i", f"color=c=black:s={TARGET_WIDTH}x{TARGET_HEIGHT}:r={TARGET_FPS}:d={dur}",
-                    "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-pix_fmt", "yuv420p",
-                    "-r", str(TARGET_FPS),
-                    "-avoid_negative_ts", "make_zero",
-                    "-movflags", "+faststart",
-                    seg_out,
-                ]
+                # Render neutral black video segment at project resolution with zero-based timestamp
+                cmd = _build_black_gap_cmd(dur, target_w, target_h, seg_out)
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 if res.returncode != 0:
                     raise RuntimeError(f"FFmpeg failed rendering black gap: {res.stderr}")
@@ -327,19 +373,7 @@ def render_project(
                     
                 if not media_path or not os.path.isfile(media_path):
                     logger.warning(f"Media file missing for ID {media_id}. Rendering black filler.")
-                    cmd = [
-                        "ffmpeg",
-                        "-y",
-                        "-f", "lavfi",
-                        "-i", f"color=c=black:s={TARGET_WIDTH}x{TARGET_HEIGHT}:r={TARGET_FPS}:d={dur}",
-                        "-c:v", "libx264",
-                        "-preset", "ultrafast",
-                        "-pix_fmt", "yuv420p",
-                        "-r", str(TARGET_FPS),
-                        "-avoid_negative_ts", "make_zero",
-                        "-movflags", "+faststart",
-                        seg_out,
-                    ]
+                    cmd = _build_black_gap_cmd(dur, target_w, target_h, seg_out)
                     subprocess.run(cmd, check=True, capture_output=True)
                     continue
                     
@@ -354,12 +388,12 @@ def render_project(
                     (m for m in project_data.get("media", []) if m.get("id") == media_id),
                     None
                 )
-                fb_w = media_meta.get("width") if media_meta else None
-                fb_h = media_meta.get("height") if media_meta else None
+                fb_w = media_meta.get("width") if media_meta else target_w
+                fb_h = media_meta.get("height") if media_meta else target_h
                 
                 src_w, src_h, _ = get_media_dimensions(media_path, fallback_w=fb_w, fallback_h=fb_h)
                 crop_params = calculate_clip_crop_params(
-                    src_w, src_h, scale=scale, pan_x=pan_x, pan_y=pan_y
+                    src_w, src_h, scale=scale, pan_x=pan_x, pan_y=pan_y, target_width=target_w, target_height=target_h
                 )
                 scaled_w = crop_params["scaled_w"]
                 scaled_h = crop_params["scaled_h"]
@@ -370,19 +404,19 @@ def render_project(
                 
                 # Direct Scale & Crop Filter with setsar=1:
                 # 1. Scale footage uniformly to scaled_w x scaled_h (preserving source aspect ratio)
-                # 2. Crop exactly 1920x1080 at (crop_x, crop_y)
+                # 2. Crop exactly target_w x target_h at (crop_x, crop_y)
                 # 3. Force setsar=1 (square pixels) to prevent anamorphic distortion
                 # 4. Standardize fps and pts
-                if scaled_w >= TARGET_WIDTH and scaled_h >= TARGET_HEIGHT:
+                if scaled_w >= target_w and scaled_h >= target_h:
                     filter_str = (
                         f"[0:v]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=disable,"
-                        f"crop={TARGET_WIDTH}:{TARGET_HEIGHT}:{crop_x}:{crop_y},"
+                        f"crop={target_w}:{target_h}:{crop_x}:{crop_y},"
                         f"setsar=1,fps={TARGET_FPS},setpts=PTS-STARTPTS[outv]"
                     )
                 else:
                     filter_str = (
                         f"[0:v]scale={scaled_w}:{scaled_h}:force_original_aspect_ratio=disable,"
-                        f"pad={TARGET_WIDTH}:{TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black,"
                         f"setsar=1,fps={TARGET_FPS},setpts=PTS-STARTPTS[outv]"
                     )
                 
@@ -412,13 +446,7 @@ def render_project(
                 if res.returncode != 0:
                     logger.error(f"FFmpeg error rendering segment {idx} for media {media_id} ({media_path}):\nReturn code: {res.returncode}\nStderr:\n{res.stderr}")
                     # Fallback to black screen on error to prevent total failure
-                    fb_cmd = [
-                        "ffmpeg", "-y", "-f", "lavfi",
-                        "-i", f"color=c=black:s={TARGET_WIDTH}x{TARGET_HEIGHT}:r={TARGET_FPS}:d={dur}",
-                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", str(TARGET_FPS),
-                        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
-                        seg_out,
-                    ]
+                    fb_cmd = _build_black_gap_cmd(dur, target_w, target_h, seg_out)
                     subprocess.run(fb_cmd, check=True, capture_output=True)
                     
         # Step 2: Concatenate all video segments and merge with voiceover audio
@@ -434,9 +462,9 @@ def render_project(
                 
         # Check if project frame overlay is enabled
         frame_config = project_data.get("frame") if isinstance(project_data, dict) else None
-        frame_enabled = True
+        frame_enabled = target_aspect != "9:16"
         if frame_config is not None and isinstance(frame_config, dict):
-            frame_enabled = bool(frame_config.get("enabled", True))
+            frame_enabled = bool(frame_config.get("enabled", frame_enabled))
             
         overlay_asset_path = ""
         if frame_config and isinstance(frame_config, dict) and frame_config.get("overlay_path"):
@@ -500,7 +528,7 @@ def render_project(
         if apply_frame_overlay:
             final_cmd += [
                 "-i", overlay_asset_path,
-                "-filter_complex", "[2:v]scale=1920:1080:flags=lanczos[frame_overlay];[0:v][frame_overlay]overlay=0:0[outv]",
+                "-filter_complex", f"[2:v]scale={target_w}:{target_h}:flags=lanczos[frame_overlay];[0:v][frame_overlay]overlay=0:0[outv]",
                 "-map", "[outv]",
                 "-map", "1:a:0",
             ]
@@ -526,7 +554,7 @@ def render_project(
         ]
             
         if progress_callback:
-            progress_callback(85.0, "Encoding master 1920x1080 MP4 with H.264 & AAC...")
+            progress_callback(85.0, f"Encoding master {target_w}x{target_h} MP4 with H.264 & AAC...")
             
         final_res = subprocess.run(final_cmd, capture_output=True, text=True)
         if final_res.returncode != 0:
@@ -536,7 +564,7 @@ def render_project(
             progress_callback(100.0, "Render complete!")
             
         # Verify rendered file
-        out_w, out_h, out_dur = get_media_dimensions(output_mp4_path)
+        out_w, out_h, out_dur = get_media_dimensions(output_mp4_path, fallback_w=target_w, fallback_h=target_h)
         file_size = os.path.getsize(output_mp4_path) if os.path.isfile(output_mp4_path) else 0
         
         return {
@@ -548,7 +576,7 @@ def render_project(
             "fps": TARGET_FPS,
             "duration": round(out_dur, 2),
             "sizeBytes": file_size,
-            "aspectRatio": "16:9",
+            "aspectRatio": target_aspect,
             "videoCodec": "h264 (yuv420p)",
             "audioCodec": "aac (44.1kHz, 192kbps)",
         }

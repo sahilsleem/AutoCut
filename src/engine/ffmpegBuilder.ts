@@ -1,8 +1,11 @@
 import { TimelineItem, ProjectFrameConfig } from '../types/project';
-
-const TARGET_WIDTH = 1920;
-const TARGET_HEIGHT = 1080;
-const TARGET_FPS = 30;
+import {
+  TARGET_WIDTH,
+  TARGET_HEIGHT,
+  TARGET_FPS,
+  calculateRenderClipGeometry,
+  generateFFmpegVideoFilter,
+} from './renderFraming';
 
 export interface RenderSegmentPlan {
   timelineItem?: TimelineItem;
@@ -12,6 +15,8 @@ export interface RenderSegmentPlan {
   outPath: string;
   width?: number;
   height?: number;
+  targetWidth?: number;
+  targetHeight?: number;
 }
 
 export interface RenderConcatPlan {
@@ -21,6 +26,8 @@ export interface RenderConcatPlan {
   outPath: string;
   frameConfig?: ProjectFrameConfig;
   overlayAssetPath?: string;
+  targetWidth?: number;
+  targetHeight?: number;
 }
 
 /**
@@ -28,11 +35,14 @@ export interface RenderConcatPlan {
  * Does not execute anything. Produces string[] equivalent to Python render_engine.py.
  */
 export function buildSegmentCommand(plan: RenderSegmentPlan): string[] {
+  const targetW = plan.targetWidth && plan.targetWidth > 0 ? plan.targetWidth : TARGET_WIDTH;
+  const targetH = plan.targetHeight && plan.targetHeight > 0 ? plan.targetHeight : TARGET_HEIGHT;
+
   // If no media is provided, generate a black gap
   if (!plan.timelineItem || !plan.mediaPath) {
     return [
       "ffmpeg", "-y", "-f", "lavfi",
-      "-i", `color=c=black:s=${TARGET_WIDTH}x${TARGET_HEIGHT}:r=${TARGET_FPS}:d=${plan.duration}`,
+      "-i", `color=c=black:s=${targetW}x${targetH}:r=${TARGET_FPS}:d=${plan.duration}`,
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", `${TARGET_FPS}`,
       "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
       plan.outPath
@@ -46,34 +56,12 @@ export function buildSegmentCommand(plan: RenderSegmentPlan): string[] {
   const pan_x = transform.x !== undefined ? transform.x : 0.0;
   const pan_y = transform.y !== undefined ? transform.y : 0.0;
   const source_start = item.sourceStart ? Math.max(0.0, item.sourceStart) : 0.0;
-  
-  const src_w = plan.width || TARGET_WIDTH;
-  const src_h = plan.height || TARGET_HEIGHT;
 
-  // calculate_clip_geometry
-  const base_scale = Math.max(TARGET_WIDTH / src_w, TARGET_HEIGHT / src_h);
-  const user_scale = Math.max(1.0, scale);
-  const total_scale = base_scale * user_scale;
+  const src_w = plan.width || targetW;
+  const src_h = plan.height || targetH;
 
-  // scaled dimensions must be even integers for H.264
-  const scaled_w = Math.max(2, Math.round((src_w * total_scale) / 2.0) * 2);
-  const scaled_h = Math.max(2, Math.round((src_h * total_scale) / 2.0) * 2);
-
-  const delta_x = TARGET_WIDTH * (pan_x / 100.0);
-  const delta_y = TARGET_HEIGHT * (pan_y / 100.0);
-
-  const raw_crop_x = Math.round((scaled_w - TARGET_WIDTH) / 2.0 - delta_x);
-  const raw_crop_y = Math.round((scaled_h - TARGET_HEIGHT) / 2.0 - delta_y);
-
-  const crop_x = Math.max(0, Math.min(Math.max(0, scaled_w - TARGET_WIDTH), raw_crop_x));
-  const crop_y = Math.max(0, Math.min(Math.max(0, scaled_h - TARGET_HEIGHT), raw_crop_y));
-
-  let filter_str = "";
-  if (scaled_w >= TARGET_WIDTH && scaled_h >= TARGET_HEIGHT) {
-    filter_str = `[0:v]scale=${scaled_w}:${scaled_h}:force_original_aspect_ratio=disable,crop=${TARGET_WIDTH}:${TARGET_HEIGHT}:${crop_x}:${crop_y},setsar=1,fps=${TARGET_FPS},setpts=PTS-STARTPTS[outv]`;
-  } else {
-    filter_str = `[0:v]scale=${scaled_w}:${scaled_h}:force_original_aspect_ratio=disable,pad=${TARGET_WIDTH}:${TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${TARGET_FPS},setpts=PTS-STARTPTS[outv]`;
-  }
+  const geom = calculateRenderClipGeometry(src_w, src_h, scale, pan_x, pan_y, targetW, targetH);
+  const filter_str = generateFFmpegVideoFilter(geom, TARGET_FPS);
 
   const cmd: string[] = ["ffmpeg", "-y"];
   if (plan.isImage) {
@@ -106,6 +94,9 @@ export function buildSegmentCommand(plan: RenderSegmentPlan): string[] {
  * Builds the final FFmpeg command array that concatenates all segments and merges audio.
  */
 export function buildConcatCommand(plan: RenderConcatPlan): string[] {
+  const targetW = plan.targetWidth && plan.targetWidth > 0 ? plan.targetWidth : TARGET_WIDTH;
+  const targetH = plan.targetHeight && plan.targetHeight > 0 ? plan.targetHeight : TARGET_HEIGHT;
+
   const final_cmd: string[] = [
     "ffmpeg",
     "-y",
@@ -128,7 +119,7 @@ export function buildConcatCommand(plan: RenderConcatPlan): string[] {
     final_cmd.push(
       "-loop", "1",
         "-i", plan.overlayAssetPath!,
-      "-filter_complex", "[2:v]scale=1920:1080:flags=lanczos[frame_overlay];[0:v][frame_overlay]overlay=0:0:shortest=1[outv]",
+      "-filter_complex", `[2:v]scale=${targetW}:${targetH}:flags=lanczos[frame_overlay];[0:v][frame_overlay]overlay=0:0:shortest=1[outv]`,
       "-map", "[outv]",
       "-map", "1:a:0"
     );

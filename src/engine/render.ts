@@ -1,5 +1,5 @@
-import { LongFormProject } from '../types/project';
-import { DEFAULT_BOLLYWOOD_FRAME } from './schema';
+import { LongFormProject, ProjectResolution, TimelineItem } from '../types/project';
+import { DEFAULT_BOLLYWOOD_FRAME, HORIZONTAL_RESOLUTION, validateSupportedResolution } from './schema';
 import { getRenderWorkerUrl } from '../config/workerConfig';
 import { getBollywoodFrameBlob } from './frameAsset';
 import { Filesystem, Directory, Encoding } from '@capacitor/filesystem';
@@ -19,11 +19,126 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export const NATIVE_TIMELINE_GAP_THRESHOLD_SECONDS = 0.04;
+const EMPTY_TIMELINE_FALLBACK_DURATION_SECONDS = 5.0;
+
+export type NativeRenderSegment =
+  | {
+      isGap: true;
+      startTime: number;
+      duration: number;
+    }
+  | {
+      isGap: false;
+      item: TimelineItem;
+      startTime: number;
+      duration: number;
+    };
+
+export interface NativeRenderSegmentPlan {
+  segments: NativeRenderSegment[];
+  totalDuration: number;
+}
+
+/**
+ * Plan chronological native render segments matching Python render_engine.py gap parity:
+ * inserts black filler segments for leading, inter-clip, and trailing timeline gaps
+ * exceeding 0.04s, and falls back to a 5.0s black segment if the timeline is empty.
+ */
+export function planNativeRenderSegments(
+  project: Pick<LongFormProject, 'timeline' | 'voiceover'>
+): NativeRenderSegmentPlan {
+  const voiceoverDuration = Math.max(0, project.voiceover?.duration || 0);
+  const timelineItems = project.timeline || [];
+
+  let maxTimelineEnd = 0;
+  for (const item of timelineItems) {
+    const start = Math.max(0, item.startTime || 0);
+    const dur = Math.max(0, item.duration || 0);
+    if (start + dur > maxTimelineEnd) {
+      maxTimelineEnd = start + dur;
+    }
+  }
+
+  let totalDuration = Math.max(voiceoverDuration, maxTimelineEnd);
+  if (totalDuration <= 0) {
+    totalDuration = EMPTY_TIMELINE_FALLBACK_DURATION_SECONDS;
+  }
+
+  const sortedItems = [...timelineItems].sort(
+    (a, b) => Math.max(0, a.startTime || 0) - Math.max(0, b.startTime || 0)
+  );
+
+  const segments: NativeRenderSegment[] = [];
+  let currentTime = 0;
+
+  for (const item of sortedItems) {
+    const startTime = Math.max(0, item.startTime || 0);
+    const duration = item.duration || 0;
+    if (duration <= 0) {
+      continue;
+    }
+
+    if (startTime - currentTime > NATIVE_TIMELINE_GAP_THRESHOLD_SECONDS) {
+      const gapDuration = startTime - currentTime;
+      segments.push({
+        isGap: true,
+        startTime: currentTime,
+        duration: gapDuration,
+      });
+      currentTime += gapDuration;
+    }
+
+    segments.push({
+      isGap: false,
+      item,
+      startTime,
+      duration,
+    });
+    currentTime = startTime + duration;
+  }
+
+  if (totalDuration - currentTime > NATIVE_TIMELINE_GAP_THRESHOLD_SECONDS) {
+    const trailingGap = totalDuration - currentTime;
+    segments.push({
+      isGap: true,
+      startTime: currentTime,
+      duration: trailingGap,
+    });
+    currentTime += trailingGap;
+  }
+
+  if (segments.length === 0) {
+    segments.push({
+      isGap: true,
+      startTime: 0,
+      duration: totalDuration,
+    });
+  }
+
+  return { segments, totalDuration };
+}
+
+function resolveRenderResolution(project: LongFormProject): ProjectResolution {
+  if (!project.resolution) {
+    return { ...HORIZONTAL_RESOLUTION };
+  }
+  const check = validateSupportedResolution(project.resolution);
+  if (!check.resolution) {
+    throw new Error(check.error || 'Unsupported project resolution for rendering.');
+  }
+  return check.resolution;
+}
+
 export async function renderVideoNativeAndroid(
   project: LongFormProject,
   onProgress?: (progress: number, message: string) => void
 ): Promise<RenderJobResult> {
   try {
+    const targetResolution = resolveRenderResolution(project);
+    const targetWidth = targetResolution.width;
+    const targetHeight = targetResolution.height;
+
     const cacheDir = await Filesystem.getUri({ directory: Directory.Cache, path: '' });
     const cacheBase = cacheDir.uri.replace(/^file:\/\//, '');
 
@@ -37,29 +152,40 @@ export async function renderVideoNativeAndroid(
       if (m.nativePath) mediaMap.set(m.id, m.nativePath.replace(/^file:\/\//, ''));
     }
 
+    const { segments, totalDuration } = planNativeRenderSegments(project);
     const segmentPaths: string[] = [];
-    const totalItems = project.timeline.length;
+    const totalSegments = segments.length;
 
-    for (let i = 0; i < totalItems; i++) {
-      const item = project.timeline[i];
+    for (let i = 0; i < totalSegments; i++) {
+      const segment = segments[i];
       const segmentOut = `${cacheBase}/segment_${i}.mp4`;
       segmentPaths.push(segmentOut);
 
-      const mediaNativePath = mediaMap.get(item.mediaId);
-      const mediaDef = project.media.find(m => m.id === item.mediaId);
-
-      const segCmd = buildSegmentCommand({
-        timelineItem: item as any,
-        mediaPath: mediaNativePath,
-        duration: item.duration,
-        outPath: segmentOut,
-        isImage: mediaDef?.type === 'image',
-        width: mediaDef?.width,
-        height: mediaDef?.height
-      });
+      const segCmd = segment.isGap
+        ? buildSegmentCommand({
+            duration: segment.duration,
+            outPath: segmentOut,
+            targetWidth,
+            targetHeight,
+          })
+        : (() => {
+            const mediaNativePath = mediaMap.get(segment.item.mediaId);
+            const mediaDef = project.media.find(m => m.id === segment.item.mediaId);
+            return buildSegmentCommand({
+              timelineItem: segment.item as any,
+              mediaPath: mediaNativePath,
+              duration: segment.duration,
+              outPath: segmentOut,
+              isImage: mediaDef?.type === 'image',
+              width: mediaDef?.width,
+              height: mediaDef?.height,
+              targetWidth,
+              targetHeight,
+            });
+          })();
 
       const args = segCmd[0] === 'ffmpeg' ? segCmd.slice(1) : segCmd;
-      onProgress?.(10 + (i / totalItems) * 50, `Rendering segment ${i + 1}/${totalItems}...`);
+      onProgress?.(10 + (i / totalSegments) * 50, `Rendering segment ${i + 1}/${totalSegments}...`);
 
       const result = await NativeFFmpeg.execute({ arguments: args });
       if (!result.success) {
@@ -95,7 +221,8 @@ export async function renderVideoNativeAndroid(
     }
 
     let framePath: string | undefined;
-    const frameConfig = project.frame || { enabled: true };
+    const isVertical = targetResolution.aspectRatio === '9:16';
+    const frameConfig = project.frame || (isVertical ? { enabled: false } : { enabled: true });
     if (frameConfig.enabled !== false) {
        try {
          const frameBlob = await getBollywoodFrameBlob(frameConfig.src);
@@ -106,8 +233,6 @@ export async function renderVideoNativeAndroid(
          console.warn('Could not process frame overlay natively:', e);
        }
     }
-
-    const totalDuration = project.timeline.reduce((acc, item) => acc + item.duration, 0);
 
     onProgress?.(70, 'Running final video assembly...');
     const concatCmd = buildConcatCommand({
@@ -121,7 +246,9 @@ export async function renderVideoNativeAndroid(
         name: frameConfig.name || '',
         src: frameConfig.src || ''
       },
-      overlayAssetPath: framePath
+      overlayAssetPath: framePath,
+      targetWidth,
+      targetHeight,
     });
 
     const finalArgs = concatCmd[0] === 'ffmpeg' ? concatCmd.slice(1) : concatCmd;
@@ -157,12 +284,12 @@ export async function renderVideoNativeAndroid(
       outputPath: mediaStoreUri,
       downloadUrl: finalOut,
       filename: galleryFilename,
-      width: 1920,
-      height: 1080,
+      width: targetWidth,
+      height: targetHeight,
       fps: 30,
       duration: totalDuration,
       sizeBytes: stat.size,
-      aspectRatio: '16:9',
+      aspectRatio: targetResolution.aspectRatio,
       videoCodec: 'libx264',
       audioCodec: 'aac'
     };
@@ -308,6 +435,8 @@ export async function requestVideoRender(
     return renderVideoNativeAndroid(project, onProgress);
   }
 
+  const targetResolution = resolveRenderResolution(project);
+
   const workerUrl = options.workerUrl || getRenderWorkerUrl();
 
   // 1. Verify worker is online
@@ -321,20 +450,29 @@ export async function requestVideoRender(
   const formData = new FormData();
 
   const frameConfig = project.frame
-    ? {
-        enabled: typeof project.frame.enabled === 'boolean' ? project.frame.enabled : true,
-        id: project.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-        name: project.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-        src: project.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-      }
-    : { ...DEFAULT_BOLLYWOOD_FRAME };
+    ? project.frame.enabled
+      ? {
+          enabled: true,
+          id: project.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
+          name: project.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
+          src: project.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
+        }
+      : {
+          enabled: false,
+          ...(project.frame.id ? { id: project.frame.id } : {}),
+          ...(project.frame.name ? { name: project.frame.name } : {}),
+          ...(project.frame.src ? { src: project.frame.src } : {}),
+        }
+    : targetResolution.aspectRatio === '9:16'
+      ? { enabled: false }
+      : { ...DEFAULT_BOLLYWOOD_FRAME };
 
   // Attach sanitized project metadata
   const projectPayload = {
     version: project.version,
     id: project.id,
     name: project.name,
-    resolution: project.resolution,
+    resolution: targetResolution,
     fps: project.fps,
     timeline: project.timeline,
     media: project.media.map((m) => ({

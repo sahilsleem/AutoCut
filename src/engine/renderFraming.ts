@@ -29,7 +29,8 @@ export interface RenderClipGeometry {
 }
 
 /**
- * Calculates exact scaled dimensions and crop coordinates for 1920x1080 16:9 rendering.
+ * Calculates exact scaled dimensions and crop coordinates for the target canvas resolution.
+ * Defaults to 1920x1080 (16:9) when targetWidth/targetHeight are omitted.
  *
  * Preserves source aspect ratio strictly (uniform scaling factor applied to both width and height).
  * Matches PreviewCanvas.tsx direct canvas framing.
@@ -39,16 +40,18 @@ export function calculateRenderClipGeometry(
   sourceHeight: number,
   scale: number = 1.0,
   panX: number = 0.0,
-  panY: number = 0.0
+  panY: number = 0.0,
+  targetWidth: number = TARGET_WIDTH,
+  targetHeight: number = TARGET_HEIGHT
 ): RenderClipGeometry {
-  const srcW = sourceWidth > 0 ? sourceWidth : TARGET_WIDTH;
-  const srcH = sourceHeight > 0 ? sourceHeight : TARGET_HEIGHT;
+  const outW = targetWidth > 0 ? targetWidth : TARGET_WIDTH;
+  const outH = targetHeight > 0 ? targetHeight : TARGET_HEIGHT;
+  const srcW = sourceWidth > 0 ? sourceWidth : outW;
+  const srcH = sourceHeight > 0 ? sourceHeight : outH;
   const sourceAspectRatio = srcW / srcH;
 
-  // 1. Uniform base scale factor ensuring full 16:9 frame coverage with zero black bars
-  // If sourceRatio < 16/9: baseScale = 1920 / srcW (fills 1920 width, overflows height)
-  // If sourceRatio >= 16/9: baseScale = 1080 / srcH (fills 1080 height, overflows width)
-  const baseScale = Math.max(TARGET_WIDTH / srcW, TARGET_HEIGHT / srcH);
+  // 1. Uniform base scale factor ensuring full target frame coverage with zero black bars
+  const baseScale = Math.max(outW / srcW, outH / srcH);
 
   // 2. Uniform total scale factor including user zoom
   const userScale = Math.max(1.0, scale || 1.0);
@@ -58,19 +61,19 @@ export function calculateRenderClipGeometry(
   const scaledWidth = Math.max(2, Math.round((srcW * totalScale) / 2) * 2);
   const scaledHeight = Math.max(2, Math.round((srcH * totalScale) / 2) * 2);
 
-  // 4. Canvas top-left placement coordinates on 1920x1080 frame
-  const deltaX = TARGET_WIDTH * ((panX || 0.0) / 100.0);
-  const deltaY = TARGET_HEIGHT * ((panY || 0.0) / 100.0);
+  // 4. Canvas top-left placement coordinates on target frame
+  const deltaX = outW * ((panX || 0.0) / 100.0);
+  const deltaY = outH * ((panY || 0.0) / 100.0);
 
-  const posX = Math.round((TARGET_WIDTH - scaledWidth) / 2 + deltaX);
-  const posY = Math.round((TARGET_HEIGHT - scaledHeight) / 2 + deltaY);
+  const posX = Math.round((outW - scaledWidth) / 2 + deltaX);
+  const posY = Math.round((outH - scaledHeight) / 2 + deltaY);
 
-  // 5. Crop offsets inside scaled footage for 1920x1080 window
-  const rawCropX = Math.round((scaledWidth - TARGET_WIDTH) / 2 - deltaX);
-  const rawCropY = Math.round((scaledHeight - TARGET_HEIGHT) / 2 - deltaY);
+  // 5. Crop offsets inside scaled footage for target window
+  const rawCropX = Math.round((scaledWidth - outW) / 2 - deltaX);
+  const rawCropY = Math.round((scaledHeight - outH) / 2 - deltaY);
 
-  const maxCropX = Math.max(0, scaledWidth - TARGET_WIDTH);
-  const maxCropY = Math.max(0, scaledHeight - TARGET_HEIGHT);
+  const maxCropX = Math.max(0, scaledWidth - outW);
+  const maxCropY = Math.max(0, scaledHeight - outH);
 
   const cropX = Math.max(0, Math.min(maxCropX, rawCropX));
   const cropY = Math.max(0, Math.min(maxCropY, rawCropY));
@@ -84,8 +87,8 @@ export function calculateRenderClipGeometry(
     cropY,
     baseScale,
     totalScale,
-    outputWidth: TARGET_WIDTH,
-    outputHeight: TARGET_HEIGHT,
+    outputWidth: outW,
+    outputHeight: outH,
     sourceAspectRatio,
     scaledAspectRatio: scaledWidth / scaledHeight,
   };
@@ -98,9 +101,11 @@ export function generateFFmpegVideoFilter(
   geom: RenderClipGeometry,
   fps: number = TARGET_FPS
 ): string {
-  if (geom.scaledWidth >= TARGET_WIDTH && geom.scaledHeight >= TARGET_HEIGHT) {
-    return `[0:v]scale=${geom.scaledWidth}:${geom.scaledHeight}:force_original_aspect_ratio=disable,crop=${TARGET_WIDTH}:${TARGET_HEIGHT}:${geom.cropX}:${geom.cropY},setsar=1,fps=${fps},setpts=PTS-STARTPTS[outv]`;
+  const outW = geom.outputWidth || TARGET_WIDTH;
+  const outH = geom.outputHeight || TARGET_HEIGHT;
+  if (geom.scaledWidth >= outW && geom.scaledHeight >= outH) {
+    return `[0:v]scale=${geom.scaledWidth}:${geom.scaledHeight}:force_original_aspect_ratio=disable,crop=${outW}:${outH}:${geom.cropX}:${geom.cropY},setsar=1,fps=${fps},setpts=PTS-STARTPTS[outv]`;
   }
-  return `[0:v]scale=${geom.scaledWidth}:${geom.scaledHeight}:force_original_aspect_ratio=disable,pad=${TARGET_WIDTH}:${TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},setpts=PTS-STARTPTS[outv]`;
+  return `[0:v]scale=${geom.scaledWidth}:${geom.scaledHeight}:force_original_aspect_ratio=disable,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},setpts=PTS-STARTPTS[outv]`;
 }
 

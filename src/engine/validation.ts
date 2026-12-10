@@ -1,4 +1,5 @@
 import { LongFormProject } from '../types/project';
+import { validateSupportedResolution } from './schema';
 
 export interface ValidationIssue {
   type: 'error' | 'warning';
@@ -21,8 +22,9 @@ export function validateProjectForRender(project: LongFormProject): ProjectValid
   const warnings: string[] = [];
 
   // 1. Resolution & Framerate Validation
-  if (!project.resolution || project.resolution.width !== 1920 || project.resolution.height !== 1080) {
-    errors.push('Output resolution must be exactly 1920×1080 (16:9).');
+  const resolutionResult = validateSupportedResolution(project.resolution);
+  if (!resolutionResult.resolution) {
+    errors.push(resolutionResult.error || 'Output resolution must be 1920×1080 (16:9) or 1080×1920 (9:16).');
   }
   if (!project.fps || project.fps !== 30) {
     warnings.push(`Project FPS is set to ${project.fps || 'undefined'}. Defaulting to 30 FPS.`);
@@ -55,7 +57,8 @@ export function validateProjectForRender(project: LongFormProject): ProjectValid
     if (!project.voiceover) {
       errors.push('Timeline is completely empty and no voiceover track exists.');
     } else {
-      warnings.push('Timeline contains no video clips. Output will be rendered as a neutral 16:9 canvas with voiceover.');
+      const aspectLabel = resolutionResult.resolution?.aspectRatio || '16:9';
+      warnings.push(`Timeline contains no video clips. Output will be rendered as a neutral ${aspectLabel} canvas with voiceover.`);
     }
   }
 

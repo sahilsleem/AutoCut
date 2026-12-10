@@ -1,32 +1,90 @@
-import { LongFormProject, MediaAsset, VoiceoverTrack } from '../types/project';
-import { DEFAULT_BOLLYWOOD_FRAME } from './schema';
+import { LongFormProject, MediaAsset, ProjectMode, ProjectResolution, VoiceoverTrack } from '../types/project';
+import {
+  getProjectModeFromResolution,
+  HORIZONTAL_RESOLUTION,
+  normalizeFrameConfig,
+  validateSupportedResolution,
+} from './schema';
 import { resolveNativeMediaUrl } from '../platform/androidMedia';
 
 const DB_NAME = 'longformai_db';
 const DB_VERSION = 1;
 const PROJECT_STORE = 'projects';
 const MEDIA_BLOBS_STORE = 'media_blobs';
-const CURRENT_PROJECT_KEY = 'current_project';
+
+export const CURRENT_PROJECT_KEY = 'current_project';
+export const VERTICAL_PROJECT_KEY = 'current_vertical_project';
+const VERTICAL_BLOB_PREFIX = 'vertical::';
 
 // In-memory fallback for environments without native IndexedDB (e.g. Node tests)
-interface StoredProjectRecord {
+export interface StoredProjectRecord {
   id: string;
   project: LongFormProject;
   revision: number;
   savedAt: number;
 }
 
-interface StoredBlobRecord {
+export interface StoredBlobRecord {
   id: string;
   name: string;
   type: string;
   mimeType: string;
   blob: Blob;
   updatedAt: number;
+  ownerMode?: ProjectMode;
 }
 
 const inMemoryProjectStore = new Map<string, StoredProjectRecord>();
 const inMemoryBlobStore = new Map<string, StoredBlobRecord>();
+
+/**
+ * Returns the canonical IndexedDB project record key for the specified editing mode.
+ */
+export function getProjectStorageKey(mode: ProjectMode = 'horizontal'): string {
+  return mode === 'vertical' ? VERTICAL_PROJECT_KEY : CURRENT_PROJECT_KEY;
+}
+
+/**
+ * Returns the storage key for a persisted media blob in the given editing mode.
+ * Horizontal preserves bare IDs for backward compatibility with existing storage.
+ */
+export function getScopedBlobKey(id: string, mode: ProjectMode = 'horizontal'): string {
+  return mode === 'vertical' ? `${VERTICAL_BLOB_PREFIX}${id}` : id;
+}
+
+/**
+ * Collects all asset and voiceover IDs referenced by a project.
+ */
+export function collectProjectAssetIds(
+  project?: Pick<LongFormProject, 'media' | 'voiceover'> | null
+): Set<string> {
+  const ids = new Set<string>();
+  if (!project) return ids;
+  for (const m of project.media || []) {
+    if (m?.id) ids.add(m.id);
+  }
+  if (project.voiceover?.id) {
+    ids.add(project.voiceover.id);
+  }
+  return ids;
+}
+
+/**
+ * Collects all native Android file paths referenced by a project.
+ */
+export function collectProjectNativePaths(
+  project?: Pick<LongFormProject, 'media' | 'voiceover'> | null
+): Set<string> {
+  const paths = new Set<string>();
+  if (!project) return paths;
+  for (const m of project.media || []) {
+    if (m?.nativePath) paths.add(m.nativePath);
+  }
+  if (project.voiceover?.nativePath) {
+    paths.add(project.voiceover.nativePath);
+  }
+  return paths;
+}
 
 /**
  * Checks if IndexedDB is supported in the current environment
@@ -76,19 +134,121 @@ export function openDB(): Promise<IDBDatabase | null> {
   });
 }
 
+async function idbPut<T>(storeName: string, record: T, onFallback: () => void): Promise<void> {
+  const db = await openDB();
+  if (!db) {
+    onFallback();
+    return;
+  }
+
+  return new Promise((resolve, reject) => {
+    try {
+      const transaction = db.transaction([storeName], 'readwrite');
+      const store = transaction.objectStore(storeName);
+      const request = store.put(record);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error);
+    } catch {
+      onFallback();
+      resolve();
+    }
+  });
+}
+
+async function idbGet<T>(
+  storeName: string,
+  key: string,
+  onFallback: () => T | null
+): Promise<T | null> {
+  const db = await openDB();
+  if (!db) {
+    return onFallback();
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = db.transaction([storeName], 'readonly');
+      const store = transaction.objectStore(storeName);
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (request.result) {
+          resolve(request.result as T);
+        } else {
+          resolve(onFallback());
+        }
+      };
+      request.onerror = () => resolve(onFallback());
+    } catch {
+      resolve(onFallback());
+    }
+  });
+}
+
+async function idbDelete(
+  storeName: string,
+  key: string,
+  onFallbackDelete: () => void
+): Promise<void> {
+  onFallbackDelete();
+  const db = await openDB();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = db.transaction([storeName], 'readwrite');
+      const store = transaction.objectStore(storeName);
+      const request = store.delete(key);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbGetAll<T>(storeName: string, onFallback: () => T[]): Promise<T[]> {
+  const db = await openDB();
+  if (!db) {
+    return onFallback();
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = db.transaction([storeName], 'readonly');
+      const store = transaction.objectStore(storeName);
+      const request = store.getAll();
+      request.onsuccess = () => {
+        resolve(Array.isArray(request.result) ? (request.result as T[]) : onFallback());
+      };
+      request.onerror = () => resolve(onFallback());
+    } catch {
+      resolve(onFallback());
+    }
+  });
+}
+
+function normalizeProjectResolutionForStorage(
+  rawResolution: unknown
+): ProjectResolution | null {
+  if (rawResolution === undefined || rawResolution === null) {
+    return { ...HORIZONTAL_RESOLUTION };
+  }
+  const check = validateSupportedResolution(rawResolution);
+  return check.resolution;
+}
+
 /**
  * Strips non-serializable properties (e.g. in-memory File instances and temporary blob: URLs)
  * while preserving all project metadata, transcripts, timings, framing, and annotations.
  */
 export function sanitizeProjectForStorage(project: LongFormProject): LongFormProject {
+  const resolution: ProjectResolution =
+    normalizeProjectResolutionForStorage(project.resolution) || { ...HORIZONTAL_RESOLUTION };
+
   return {
     ...project,
-    frame: project.frame ? {
-      enabled: typeof project.frame.enabled === 'boolean' ? project.frame.enabled : true,
-      id: project.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-      name: project.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-      src: project.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-    } : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true },
+    resolution,
+    frame: normalizeFrameConfig(project.frame, resolution),
     media: project.media.map((m) => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { file, url, ...rest } = m;
@@ -111,177 +271,266 @@ export function sanitizeProjectForStorage(project: LongFormProject): LongFormPro
 }
 
 /**
- * Persists project state locally to IndexedDB
+ * Persists project state locally to IndexedDB under its mode-specific key.
+ * Preserves 'current_project' for 16:9 horizontal and uses 'current_vertical_project' for 9:16 vertical.
  */
 export async function saveProjectLocal(
   project: LongFormProject,
-  revision: number = Date.now()
+  revision: number = Date.now(),
+  expectedMode?: ProjectMode
 ): Promise<void> {
+  const detectedMode = getProjectModeFromResolution(project.resolution);
+  if (expectedMode && detectedMode !== expectedMode) {
+    throw new Error(
+      `Refusing to save ${detectedMode} project under ${expectedMode} storage key.`
+    );
+  }
+
+  const targetMode = expectedMode ?? detectedMode;
+  const storageKey = getProjectStorageKey(targetMode);
   const sanitized = sanitizeProjectForStorage(project);
   const record: StoredProjectRecord = {
-    id: CURRENT_PROJECT_KEY,
+    id: storageKey,
     project: sanitized,
     revision,
     savedAt: Date.now(),
   };
 
-  const db = await openDB();
-  if (!db) {
-    inMemoryProjectStore.set(CURRENT_PROJECT_KEY, record);
-    return;
-  }
-
-  return new Promise((resolve, reject) => {
-    try {
-      const transaction = db.transaction([PROJECT_STORE], 'readwrite');
-      const store = transaction.objectStore(PROJECT_STORE);
-      const request = store.put(record);
-
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    } catch (e) {
-      inMemoryProjectStore.set(CURRENT_PROJECT_KEY, record);
-      resolve();
-    }
+  await idbPut(PROJECT_STORE, record, () => {
+    inMemoryProjectStore.set(storageKey, record);
   });
 }
 
 /**
- * Loads the saved project from local IndexedDB
+ * Loads the saved project for the requested mode from local IndexedDB.
+ * Legacy projects missing `resolution` default to horizontal (1920x1080) and are never loaded into vertical mode.
  */
-export async function loadProjectLocal(): Promise<StoredProjectRecord | null> {
-  const db = await openDB();
-  if (!db) {
-    return inMemoryProjectStore.get(CURRENT_PROJECT_KEY) || null;
+export async function loadProjectLocal(
+  mode: ProjectMode = 'horizontal'
+): Promise<StoredProjectRecord | null> {
+  const storageKey = getProjectStorageKey(mode);
+  const rawRecord = await idbGet<StoredProjectRecord>(
+    PROJECT_STORE,
+    storageKey,
+    () => inMemoryProjectStore.get(storageKey) || null
+  );
+
+  if (!rawRecord || !rawRecord.project) {
+    return null;
   }
 
-  return new Promise((resolve) => {
-    try {
-      const transaction = db.transaction([PROJECT_STORE], 'readonly');
-      const store = transaction.objectStore(PROJECT_STORE);
-      const request = store.get(CURRENT_PROJECT_KEY);
+  const resolvedResolution = normalizeProjectResolutionForStorage(rawRecord.project.resolution);
+  if (!resolvedResolution) {
+    return null;
+  }
 
-      request.onsuccess = () => {
-        if (request.result) {
-          resolve(request.result as StoredProjectRecord);
-        } else {
-          resolve(inMemoryProjectStore.get(CURRENT_PROJECT_KEY) || null);
-        }
-      };
+  if (getProjectModeFromResolution(resolvedResolution) !== mode) {
+    return null;
+  }
 
-      request.onerror = () => {
-        resolve(inMemoryProjectStore.get(CURRENT_PROJECT_KEY) || null);
-      };
-    } catch {
-      resolve(inMemoryProjectStore.get(CURRENT_PROJECT_KEY) || null);
+  const normalizedProject: LongFormProject = {
+    ...rawRecord.project,
+    resolution: resolvedResolution,
+    frame: normalizeFrameConfig(rawRecord.project.frame, resolvedResolution),
+  };
+
+  return {
+    ...rawRecord,
+    project: normalizedProject,
+  };
+}
+
+async function getOtherProjectsReferencedAssets(excludeStorageKey: string): Promise<{
+  assetIds: Set<string>;
+  nativePaths: Set<string>;
+}> {
+  const records = await idbGetAll<StoredProjectRecord>(PROJECT_STORE, () =>
+    Array.from(inMemoryProjectStore.values())
+  );
+
+  const assetIds = new Set<string>();
+  const nativePaths = new Set<string>();
+
+  for (const record of records) {
+    if (!record || record.id === excludeStorageKey || !record.project) continue;
+    for (const id of collectProjectAssetIds(record.project)) {
+      assetIds.add(id);
     }
-  });
+    for (const nativePath of collectProjectNativePaths(record.project)) {
+      nativePaths.add(nativePath);
+    }
+  }
+
+  return { assetIds, nativePaths };
 }
 
 /**
- * Persists a media binary blob / file to IndexedDB
+ * Checks whether a native file path is still referenced by another persisted project.
+ */
+export async function isNativePathReferencedByOtherMode(
+  nativePath: string,
+  mode: ProjectMode
+): Promise<boolean> {
+  if (!nativePath) return false;
+  const { nativePaths } = await getOtherProjectsReferencedAssets(getProjectStorageKey(mode));
+  return nativePaths.has(nativePath);
+}
+
+/**
+ * Persists a media binary blob / file to IndexedDB.
+ * When `mode` is 'vertical', uses an isolated vertical keyspace; 'horizontal' preserves bare IDs for compatibility.
  */
 export async function saveMediaBlob(
   id: string,
   fileOrBlob: File | Blob,
   name: string,
-  type: string
+  type: string,
+  mode?: ProjectMode
 ): Promise<void> {
-  const mimeType = fileOrBlob.type || (type === 'video' ? 'video/mp4' : type === 'audio' ? 'audio/wav' : 'image/jpeg');
+  const storageKey = mode ? getScopedBlobKey(id, mode) : id;
+  const mimeType =
+    fileOrBlob.type || (type === 'video' ? 'video/mp4' : type === 'audio' ? 'audio/wav' : 'image/jpeg');
   const record: StoredBlobRecord = {
-    id,
+    id: storageKey,
     name,
     type,
     mimeType,
     blob: fileOrBlob,
     updatedAt: Date.now(),
+    ...(mode ? { ownerMode: mode } : {}),
   };
 
-  const db = await openDB();
-  if (!db) {
-    inMemoryBlobStore.set(id, record);
+  await idbPut(MEDIA_BLOBS_STORE, record, () => {
+    inMemoryBlobStore.set(storageKey, record);
+  });
+}
+
+async function getRawBlobRecord(storageKey: string): Promise<StoredBlobRecord | null> {
+  return idbGet<StoredBlobRecord>(
+    MEDIA_BLOBS_STORE,
+    storageKey,
+    () => inMemoryBlobStore.get(storageKey) || null
+  );
+}
+
+/**
+ * Retrieves a media binary blob from IndexedDB with mode isolation.
+ */
+export async function getMediaBlob(
+  id: string,
+  mode?: ProjectMode
+): Promise<StoredBlobRecord | null> {
+  if (mode === 'vertical') {
+    const verticalRecord = await getRawBlobRecord(getScopedBlobKey(id, 'vertical'));
+    if (verticalRecord) {
+      return verticalRecord;
+    }
+    // Fallback for un-scoped 4-arg saves only when not owned by horizontal
+    const bareRecord = await getRawBlobRecord(id);
+    if (bareRecord && bareRecord.ownerMode !== 'horizontal') {
+      return bareRecord;
+    }
+    return null;
+  }
+
+  const record = await getRawBlobRecord(id);
+  if (record && record.ownerMode !== 'vertical') {
+    return record;
+  }
+  return null;
+}
+
+async function deleteRawBlobRecord(storageKey: string): Promise<void> {
+  await idbDelete(MEDIA_BLOBS_STORE, storageKey, () => {
+    inMemoryBlobStore.delete(storageKey);
+  });
+}
+
+/**
+ * Deletes a media blob from IndexedDB safely.
+ * When `mode` is supplied, only removes blobs owned by that mode and never deletes shared blobs still referenced by another project.
+ */
+export async function deleteMediaBlob(id: string, mode?: ProjectMode): Promise<void> {
+  if (!mode) {
+    await deleteRawBlobRecord(id);
     return;
   }
 
-  return new Promise((resolve, reject) => {
-    try {
-      const transaction = db.transaction([MEDIA_BLOBS_STORE], 'readwrite');
-      const store = transaction.objectStore(MEDIA_BLOBS_STORE);
-      const request = store.put(record);
+  const targetStorageKey = getProjectStorageKey(mode);
+  const otherMode: ProjectMode = mode === 'vertical' ? 'horizontal' : 'vertical';
 
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    } catch (e) {
-      inMemoryBlobStore.set(id, record);
-      resolve();
-    }
-  });
-}
-
-/**
- * Retrieves a media binary blob from IndexedDB
- */
-export async function getMediaBlob(id: string): Promise<StoredBlobRecord | null> {
-  const db = await openDB();
-  if (!db) {
-    return inMemoryBlobStore.get(id) || null;
+  if (mode === 'vertical') {
+    await deleteRawBlobRecord(getScopedBlobKey(id, 'vertical'));
   }
 
-  return new Promise((resolve) => {
-    try {
-      const transaction = db.transaction([MEDIA_BLOBS_STORE], 'readonly');
-      const store = transaction.objectStore(MEDIA_BLOBS_STORE);
-      const request = store.get(id);
+  const otherRefs = await getOtherProjectsReferencedAssets(targetStorageKey);
+  if (otherRefs.assetIds.has(id)) {
+    return;
+  }
 
-      request.onsuccess = () => {
-        if (request.result) {
-          resolve(request.result as StoredBlobRecord);
-        } else {
-          resolve(inMemoryBlobStore.get(id) || null);
-        }
-      };
-
-      request.onerror = () => {
-        resolve(inMemoryBlobStore.get(id) || null);
-      };
-    } catch {
-      resolve(inMemoryBlobStore.get(id) || null);
-    }
-  });
+  const bareRecord = await getRawBlobRecord(id);
+  if (bareRecord && bareRecord.ownerMode !== otherMode) {
+    await deleteRawBlobRecord(id);
+  }
 }
 
 /**
- * Deletes a media blob from IndexedDB
+ * Deletes multiple media blobs from IndexedDB safely for the given mode.
  */
-export async function deleteMediaBlob(id: string): Promise<void> {
-  inMemoryBlobStore.delete(id);
-  const db = await openDB();
-  if (!db) return;
-
-  return new Promise((resolve) => {
-    try {
-      const transaction = db.transaction([MEDIA_BLOBS_STORE], 'readwrite');
-      const store = transaction.objectStore(MEDIA_BLOBS_STORE);
-      const request = store.delete(id);
-      request.onsuccess = () => resolve();
-      request.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-/**
- * Deletes multiple media blobs from IndexedDB
- */
-export async function deleteMediaBlobs(ids: string[]): Promise<void> {
+export async function deleteMediaBlobs(ids: string[], mode?: ProjectMode): Promise<void> {
   for (const id of ids) {
-    await deleteMediaBlob(id);
+    await deleteMediaBlob(id, mode);
   }
 }
 
 /**
- * Clears the local saved project and all media blobs from IndexedDB
+ * Clears ONLY the specified mode's persisted project and its exclusively owned media blobs.
+ * Preserves the other mode's project and any media blobs referenced by it.
+ */
+export async function clearProjectLocal(
+  mode: ProjectMode,
+  extraCandidateAssetIds: string[] = []
+): Promise<void> {
+  const targetStorageKey = getProjectStorageKey(mode);
+  const otherMode: ProjectMode = mode === 'vertical' ? 'horizontal' : 'vertical';
+
+  const targetRecord = await idbGet<StoredProjectRecord>(
+    PROJECT_STORE,
+    targetStorageKey,
+    () => inMemoryProjectStore.get(targetStorageKey) || null
+  );
+
+  await idbDelete(PROJECT_STORE, targetStorageKey, () => {
+    inMemoryProjectStore.delete(targetStorageKey);
+  });
+
+  const candidateIds = new Set<string>(collectProjectAssetIds(targetRecord?.project));
+  for (const id of extraCandidateAssetIds) {
+    if (id) candidateIds.add(id);
+  }
+
+  if (candidateIds.size === 0) {
+    return;
+  }
+
+  const otherRefs = await getOtherProjectsReferencedAssets(targetStorageKey);
+
+  for (const assetId of candidateIds) {
+    if (mode === 'vertical') {
+      await deleteRawBlobRecord(getScopedBlobKey(assetId, 'vertical'));
+    }
+
+    if (!otherRefs.assetIds.has(assetId)) {
+      const bareRecord = await getRawBlobRecord(assetId);
+      if (bareRecord && bareRecord.ownerMode !== otherMode) {
+        await deleteRawBlobRecord(assetId);
+      }
+    }
+  }
+}
+
+/**
+ * Clears ALL saved projects and media blobs globally from IndexedDB (explicit global reset / test teardown).
  */
 export async function clearLocalProject(): Promise<void> {
   inMemoryProjectStore.clear();
@@ -305,21 +554,23 @@ export async function clearLocalProject(): Promise<void> {
 
 /**
  * Re-hydrates a loaded project with fresh object URLs and File instances
- * from the stored IndexedDB media blobs.
+ * from the stored IndexedDB media blobs in that project's mode namespace.
  */
 export async function hydrateProjectWithBlobs(storedProject: LongFormProject): Promise<LongFormProject> {
+  const resolution =
+    normalizeProjectResolutionForStorage(storedProject.resolution) || { ...HORIZONTAL_RESOLUTION };
+  const mode = getProjectModeFromResolution(resolution);
+
   const hydratedMedia: MediaAsset[] = await Promise.all(
     storedProject.media.map(async (m) => {
-      // If it's a native Android media asset
       if (m.nativePath) {
         return {
           ...m,
-          url: resolveNativeMediaUrl(m.nativePath)
+          url: resolveNativeMediaUrl(m.nativePath),
         };
       }
 
-      // Existing browser fallback for IndexedDB blobs
-      const blobRecord = await getMediaBlob(m.id);
+      const blobRecord = await getMediaBlob(m.id, mode);
       if (blobRecord && blobRecord.blob) {
         const file = new File([blobRecord.blob], m.name, {
           type: blobRecord.mimeType || blobRecord.blob.type,
@@ -334,7 +585,7 @@ export async function hydrateProjectWithBlobs(storedProject: LongFormProject): P
       }
       return {
         ...m,
-        url: '', // Unlinked, requires relink
+        url: '',
       };
     })
   );
@@ -347,7 +598,7 @@ export async function hydrateProjectWithBlobs(storedProject: LongFormProject): P
         url: resolveNativeMediaUrl(storedProject.voiceover.nativePath),
       };
     } else {
-      const voBlobRecord = await getMediaBlob(storedProject.voiceover.id);
+      const voBlobRecord = await getMediaBlob(storedProject.voiceover.id, mode);
       if (voBlobRecord && voBlobRecord.blob) {
         const file = new File([voBlobRecord.blob], storedProject.voiceover.name, {
           type: voBlobRecord.mimeType || voBlobRecord.blob.type,
@@ -370,12 +621,8 @@ export async function hydrateProjectWithBlobs(storedProject: LongFormProject): P
 
   return {
     ...storedProject,
-    frame: storedProject.frame ? {
-      enabled: typeof storedProject.frame.enabled === 'boolean' ? storedProject.frame.enabled : true,
-      id: storedProject.frame.id || DEFAULT_BOLLYWOOD_FRAME.id,
-      name: storedProject.frame.name || DEFAULT_BOLLYWOOD_FRAME.name,
-      src: storedProject.frame.src || DEFAULT_BOLLYWOOD_FRAME.src,
-    } : { ...DEFAULT_BOLLYWOOD_FRAME, enabled: true },
+    resolution,
+    frame: normalizeFrameConfig(storedProject.frame, resolution),
     media: hydratedMedia,
     voiceover: hydratedVoiceover,
   };

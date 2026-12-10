@@ -4,9 +4,27 @@ import {
   requestVideoRender,
   shareRenderedVideoNativeAndroid,
 } from '../engine/render';
-import { formatTimecode } from '../engine/schema';
+import { formatTimecode, getProjectModeFromResolution, HORIZONTAL_RESOLUTION } from '../engine/schema';
 import { validateProjectForRender } from '../engine/validation';
 import { isNativeAndroid } from '../platform/androidMedia';
+
+export function getRenderModalMetadata(project: Pick<LongFormProject, 'resolution'>): {
+  modeLabel: string;
+  width: number;
+  height: number;
+  aspectRatio: '16:9' | '9:16';
+  resolutionLabel: string;
+} {
+  const res = project.resolution || HORIZONTAL_RESOLUTION;
+  const isVertical = getProjectModeFromResolution(res) === 'vertical';
+  return {
+    modeLabel: isVertical ? 'Semantic Vertical' : 'Long-Form',
+    width: res.width,
+    height: res.height,
+    aspectRatio: res.aspectRatio,
+    resolutionLabel: `${res.width}×${res.height} (${res.aspectRatio})`,
+  };
+}
 
 
 interface RenderModalProps {
@@ -71,6 +89,10 @@ export const RenderModal: React.FC<RenderModalProps> = ({
   if (!isOpen) return null;
 
   const clipCount = project.timeline.length;
+  const formatMeta = getRenderModalMetadata(project);
+  const exportedWidth = result?.width || formatMeta.width;
+  const exportedHeight = result?.height || formatMeta.height;
+  const exportedAspect = result?.aspectRatio || formatMeta.aspectRatio;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex flex-col justify-end animate-in fade-in duration-200 select-none">
@@ -83,8 +105,8 @@ export const RenderModal: React.FC<RenderModalProps> = ({
 
             
 
-            <div className="text-slate-400 text-sm mb-6 font-mono">
-              {formatTimecode(totalDuration)} · {clipCount} clips · 1080p
+            <div className="text-slate-400 text-sm mb-6 font-mono text-center">
+              {formatTimecode(totalDuration)} · {clipCount} clips · {formatMeta.resolutionLabel}
             </div>
 
             {missingFiles > 0 ? (
@@ -128,7 +150,9 @@ export const RenderModal: React.FC<RenderModalProps> = ({
               <svg className="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7" /></svg>
             </div>
             <h2 className="text-xl font-bold text-white mb-1">Your video is ready</h2>
-            <p className="text-sm text-slate-400 mb-8">Saved to Gallery</p>
+            <p className="text-sm text-slate-400 mb-8">
+              Saved to Gallery · {exportedWidth}×{exportedHeight} ({exportedAspect})
+            </p>
 
             <div className="flex flex-col w-full gap-3">
               <button 

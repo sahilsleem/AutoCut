@@ -151,7 +151,7 @@ export const WorkflowBar: React.FC<WorkflowBarProps> = ({
         {/* Step 4: Frame */}
         <div
           className="flex items-center gap-1.5 min-h-[34px] sm:min-h-[30px] px-3 py-1.5 rounded-md bg-slate-800/80 text-slate-300 border border-slate-700 whitespace-nowrap shrink-0 text-xs font-medium"
-          title="Adjust clip framing directly in 16:9 preview (drag to pan, scroll/pinch to zoom)"
+          title="Adjust clip framing directly in preview (drag to pan, scroll/pinch to zoom)"
         >
           <span>4. Frame</span>
         </div>
@@ -162,7 +162,7 @@ export const WorkflowBar: React.FC<WorkflowBarProps> = ({
         <button
           onClick={onOpenRenderModal}
           className="flex items-center gap-1.5 min-h-[34px] sm:min-h-[30px] px-3.5 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-semibold transition-colors whitespace-nowrap shrink-0 text-xs shadow-md shadow-blue-900/40 active:scale-98"
-          title="Render Final 1920x1080 MP4 Video"
+          title="Render Final MP4 Video"
         >
           <Video className="w-3.5 h-3.5 shrink-0" />
           <span>5. Render</span>

@@ -12,8 +12,8 @@ export interface TransformState {
   x: number;          // Pan X offset in percentage (-50% to +50%)
   y: number;          // Pan Y offset in percentage (-50% to +50%)
   scale: number;      // Zoom scale multiplier (1.0 = standard fit, up to 5.0)
-  fitMode: FitMode;   // 'cover' fills 16:9 frame, 'contain' shows full media with letterbox, 'custom' allows freeform crop
-  crop: CropRect;     // Normalized 16:9 crop window
+  fitMode: FitMode;   // 'cover' fills target frame, 'contain' shows full media with letterbox, 'custom' allows freeform crop
+  crop: CropRect;     // Normalized target-aspect crop window
 }
 
 export interface MediaKeyframe {
@@ -432,11 +432,20 @@ export interface VoiceoverTrack {
   createdAt: number;
 }
 
-export interface ProjectResolution {
-  width: 1920;
-  height: 1080;
-  aspectRatio: '16:9';
-}
+export type ProjectAspectRatio = '16:9' | '9:16';
+export type ProjectMode = 'horizontal' | 'vertical';
+
+export type ProjectResolution =
+  | {
+      width: 1920;
+      height: 1080;
+      aspectRatio: '16:9';
+    }
+  | {
+      width: 1080;
+      height: 1920;
+      aspectRatio: '9:16';
+    };
 
 export interface ProjectFrameConfig {
   enabled: boolean;
